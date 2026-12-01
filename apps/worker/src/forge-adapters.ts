@@ -427,7 +427,7 @@ export function trainPort(env: WorkerEnv): TrainPort {
 
 export function forgePlanner(env: WorkerEnv): GoalPlanner | null {
   return aiGoalPlanner({
-    ai: env.AI ?? null,
+    ai: null,
     artifacts: env.ARTIFACTS ?? null,
     gatewayId: async () => env.AI_GATEWAY_ID ?? (await getSetting(env.DB, SETTING_KEYS.aiGatewayId)) ?? undefined,
   });

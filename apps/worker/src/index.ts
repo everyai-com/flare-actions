@@ -476,7 +476,7 @@ async function serveMcpRequest(
   const handler = createMcpHandler(() =>
     buildMcpServer({
       db: env.DB,
-      ai: env.AI,
+      ai: undefined, // Workers AI removed
       canWrite,
       repos: props.repos,
       isAdmin: props.isAdmin,
@@ -1536,7 +1536,7 @@ async function handleStatusCallback(
       const jobs = await getJobsForRun(env.DB, runId);
       const jobName = jobs.find((j) => j.id === jobId)?.name ?? "";
       ctx.waitUntil(
-        triageAndStore(env.DB, env.AI, run, jobId, jobName, cappedLog, result, {
+        triageAndStore(env.DB, undefined, run, jobId, jobName, cappedLog, result, {
           gatewayId: env.AI_GATEWAY_ID,
           webSearch: env.TRIAGE_WEB_SEARCH === "1" ? true : undefined,
           model: env.TRIAGE_MODEL,
@@ -2374,7 +2374,7 @@ export async function runTournamentTick(env: WorkerEnv): Promise<TournamentTickR
   try {
     const verdicts = await verdictPass(env.DB, {
       artifacts: env.ARTIFACTS ?? null,
-      ai: env.AI ?? null,
+      ai: null,
       gatewayId: env.AI_GATEWAY_ID,
       model: env.TRIAGE_MODEL,
     });
@@ -4707,26 +4707,8 @@ export default {
       if (request.method === "POST" && url.pathname === "/v1/admin/generate") {
         const ident = await authIdentity(request, env);
         if (!ident || ident.scope !== "admin") return json({ error: "unauthorized" }, 401);
-        if (!env.AI) return json({ error: "AI not configured" }, 501);
-        const body = (await request.json().catch(() => ({}))) as { prompt?: unknown };
-        if (typeof body.prompt !== "string" || !body.prompt.trim() || body.prompt.length > 2000) {
-          return json({ error: "prompt is required (max 2000 chars)" }, 400);
-        }
-        const outcome = await runGenerateWithStatus(env.AI, body.prompt, {
-          gatewayId: env.AI_GATEWAY_ID ?? (await getSetting(env.DB, SETTING_KEYS.aiGatewayId)) ?? undefined,
-        });
-        if (outcome.status === "busy") {
-          return new Response(JSON.stringify({ error: "model busy, retry later" }), {
-            status: 503,
-            headers: { "Content-Type": "application/json", "Cache-Control": "no-store", "Retry-After": "30" },
-          });
-        }
-        if (outcome.status !== "ok") return json({ error: "generation failed" }, 502);
-        await audit(env.DB, ident.actor, "pipeline.generate", body.prompt.slice(0, 80));
-        ctx.waitUntil(
-          annotateSpan({ actor: ident.actor, "genai.prompt_chars": body.prompt.length, "genai.outcome": outcome.status }),
-        );
-        return json({ yaml: outcome.yaml });
+        // Workers AI was removed: pipeline generation is no longer available.
+        return json({ error: "AI features are not available" }, 503);
       }
       return json({ error: "not found" }, 404);
     } catch (err) {
@@ -4935,8 +4917,8 @@ export default {
         if (creds && (await getSetting(env.DB, SETTING_KEYS.healOnFailure)) === "1") {
           const { processed, healed } = await processHealClaims({
             db: env.DB,
-            ai: env.AI,
-            judge: env.AI ? (text) => judgeFlaky(env.AI, text, { gatewayId: env.AI_GATEWAY_ID }) : undefined,
+            ai: undefined,
+            judge: undefined, // Workers AI removed
             installationToken: async (installationId: number) => {
               const jwt = await mintAppJwt(creds.appId, creds.privateKey);
               return getInstallationToken(jwt, installationId);

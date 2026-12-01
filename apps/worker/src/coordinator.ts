@@ -68,14 +68,8 @@ const MIN_ALARM_DELAY_MS = 250;
 const REPO_HEADER = "X-Flare-Forge-Repo";
 
 function embedderFor(env: WorkerEnv): ((texts: string[]) => Promise<number[][]>) | null {
-  const ai = env.AI;
-  if (!ai) return null;
-  return async (texts: string[]) => {
-    const out: unknown = await ai.run(EMBED_MODEL, { text: texts });
-    const data = typeof out === "object" && out !== null ? (out as { data?: unknown }).data : undefined;
-    if (!Array.isArray(data)) return [];
-    return data.filter((row): row is number[] => Array.isArray(row) && row.every((x) => typeof x === "number"));
-  };
+  void env; // Workers AI removed: no embeddings.
+  return null;
 }
 
 // ---------------------------------------------------------------------------

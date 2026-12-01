@@ -73,7 +73,7 @@ export function trainDepsFromEnv(env: WorkerEnv, opts: { launch?: boolean } = {}
           await wf.create({ id: trainInstanceId(repo, key), params: { repo } });
         }
       : null,
-    ai: env.AI ?? null,
+    ai: null,
     gatewayId: env.AI_GATEWAY_ID,
   };
   deps.notes = createWhyNotesWriter({ git, http, fs: deps.fs, remoteFor: deps.remoteFor, artifacts: deps.artifacts });
