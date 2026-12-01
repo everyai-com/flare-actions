@@ -30,7 +30,6 @@ export interface SeatsEnv {
   CACHE: R2Bucket;
   RUN_QUEUE: Queue;
   SEAT_QUEUE: Queue;
-  AI: Ai;
   ANALYTICS?: AnalyticsEngineDataset;
   BROWSER?: BrowserWorker;
   EMAIL?: SendEmail;
@@ -223,7 +222,7 @@ async function seatDeps(
       : {}),
     queue: env.RUN_QUEUE,
     seatQueue: env.SEAT_QUEUE,
-    ai: env.AI,
+    ai: undefined, // Workers AI removed
     analytics: env.ANALYTICS,
     basin: basinSink(env, doCtx),
     browser: browserBinding
