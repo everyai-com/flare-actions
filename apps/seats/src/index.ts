@@ -1,6 +1,7 @@
 import { BoxSeat, ContainerSeat, ContainerSeatV2, type SeatsEnv } from "./seat-do";
 import { boxDoName, listBoxes } from "./box";
 import { seatTokenAuthorized } from "./seat";
+import { deliverWake, runOnSeat } from "./wake.ts";
 
 export { BoxSeat, ContainerSeat, ContainerSeatV2 };
 // Sandbox SDK gateways: the container reaches these through the
@@ -65,16 +66,11 @@ export default {
         return Response.json({ error: "jobId required" }, { status: 400 });
       }
       console.log(JSON.stringify({ level: "info", msg: "seat run accepted", jobId: body.jobId }));
-      // V2 (durable_object policy) serves new jobs; in-flight V1 jobs
-      // finish on V1. Rollback: point these two stubs at env.SEATS.
-      const stub = env.SEATS_V2.get(env.SEATS_V2.idFromName(`job-${body.jobId}`));
-      return stub.fetch(
-        new Request("https://seat/run", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ jobId: body.jobId }),
-        }),
-      );
+      // V2 (durable_object policy) serves new jobs; falls back to V1
+      // when V2 has no seat image (see wake.ts).
+      const v2 = env.SEATS_V2.get(env.SEATS_V2.idFromName(`job-${body.jobId}`));
+      const v1 = env.SEATS.get(env.SEATS.idFromName(`job-${body.jobId}`));
+      return (await runOnSeat(body.jobId, v2, v1)).res;
     }
     return Response.json({ error: "not found" }, { status: 404 });
   },
@@ -92,14 +88,14 @@ export default {
             msg.ack();
             return;
           }
-          const stub = env.SEATS_V2.get(env.SEATS_V2.idFromName(`job-${jobId}`));
-          await stub.fetch(
-            new Request("https://seat/run", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ jobId }),
-            }),
-          );
+          const v2 = env.SEATS_V2.get(env.SEATS_V2.idFromName(`job-${jobId}`));
+          const v1 = env.SEATS.get(env.SEATS.idFromName(`job-${jobId}`));
+          const out = await deliverWake(jobId, v2, v1);
+          if (out.action === "retry") {
+            console.log(JSON.stringify({ level: "warn", msg: "seat wake failed; retrying", jobId, ...out }));
+            msg.retry({ delaySeconds: 30 });
+            return;
+          }
           msg.ack();
         } catch {
           msg.retry();

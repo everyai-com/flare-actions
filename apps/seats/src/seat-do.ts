@@ -1,3 +1,4 @@
+import { SEAT_UNCONFIGURED } from "./wake.ts";
 import { DurableObject } from "cloudflare:workers";
 import type { BrowserWorker } from "@cloudflare/puppeteer";
 import { DirectoryBackup, Files, S3Mount } from "@cloudflare/sandbox";
@@ -357,7 +358,10 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
     const container = this.ctx.container;
     if (!container) return Response.json({ error: "no container bound" }, { status: 500 });
     if (!container.images["seat"]) {
-      return Response.json({ error: "seat image not configured (durable_object policy)" }, { status: 500 });
+      return Response.json(
+        { error: "seat image not configured (durable_object policy)", code: SEAT_UNCONFIGURED },
+        { status: 503 },
+      );
     }
     const jobId = body.jobId;
     const env = this.env;
