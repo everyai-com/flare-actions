@@ -8,8 +8,12 @@
 //                 sources, test reports)
 //   cron        → minute tick calling the Worker's scheduled(), run
 //                 only by the holder of the `cron` lease (multi-process safe)
-// Durable Objects, Workflows, Artifacts, Email, AI, Analytics are unset
-// (forge deferred; the rest already degrade to skip).
+//   EMAIL       → SMTP (SMTP_HOST/PORT/USER/PASS) when SMTP_HOST is set,
+//                 else unset (notifications skip, as without the binding)
+//   ANALYTICS   → node_analytics table (90-day prune)
+// AI stays off: the Worker passes no inference binding since Workers AI
+// was removed, and triage/heal skip. Durable Objects, Workflows and
+// Artifacts (forge) are unset — deferred.
 //
 // Config via env (systemd EnvironmentFile): PORT, FLARE_DB_PATH,
 // PUBLIC_URL, plus the usual Worker secrets (SECRETS_KEY required).
@@ -20,6 +24,8 @@ import type { WorkerEnv } from "../../worker/src/env.ts";
 import { SqliteD1, applyMigrations } from "./sqlite.ts";
 import { FsBlobStore } from "./blobs.ts";
 import { DbQueue, acquireLease, ensureNodeTables } from "./queue.ts";
+import { smtpConfigFromEnv, smtpMailer } from "./mail.ts";
+import { SqliteAnalytics, ensureAnalyticsTable } from "./analytics.ts";
 import { randomUUID } from "node:crypto";
 
 export interface ServerConfig {
@@ -70,11 +76,14 @@ function nodeContext(tasks: BackgroundTasks): ExecutionContext {
 // Build the Worker env from Node adapters. The object literal is checked
 // against the subset of WorkerEnv the Node host provides; the rest of the
 // bindings are optional at runtime (the worker guards each one).
-export function buildEnv(cfg: ServerConfig, db: SqliteD1, runQueue: DbQueue): WorkerEnv {
+export function buildEnv(cfg: ServerConfig, db: SqliteD1, runQueue: DbQueue, analytics: SqliteAnalytics): WorkerEnv {
+  const smtp = smtpConfigFromEnv(cfg.secrets);
   const env: Partial<WorkerEnv> & Record<string, unknown> = {
     DB: db,
     RUN_QUEUE: runQueue,
     CACHE: new FsBlobStore(cfg.blobDir),
+    ANALYTICS: analytics,
+    ...(smtp ? { EMAIL: smtpMailer(smtp) } : {}),
     ENVIRONMENT: "production",
   };
   for (const key of SECRET_KEYS) {
@@ -146,7 +155,16 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
   if (applied.length) log("info", "migrations applied", { count: applied.length });
   ensureNodeTables(db);
   const runQueue = new DbQueue(db, "flare-actions-runs");
-  const env = buildEnv(cfg, db, runQueue);
+  ensureAnalyticsTable(db);
+  const analytics = new SqliteAnalytics(db);
+  const env = buildEnv(cfg, db, runQueue, analytics);
+  const pruner = setInterval(() => {
+    try {
+      analytics.prune();
+    } catch (err) {
+      log("warn", "analytics prune failed", { error: String(err) });
+    }
+  }, 3_600_000);
   const tasks = new BackgroundTasks();
   const ctx = nodeContext(tasks);
 
@@ -214,6 +232,7 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
     async close() {
       if (timer) clearInterval(timer);
       clearInterval(consumer);
+      clearInterval(pruner);
       await new Promise<void>((r) => server.close(() => r()));
       await tasks.drain();
       db.close();
