@@ -7,6 +7,11 @@ import { cacheMountArgs, cleanWorkRoot, containerArgsFromEnv, diskVerdict } from
 describe("vm helpers", () => {
   it("adds nothing without FLARE_CACHE_DIR (Mac runners unchanged)", () => {
     expect(cacheMountArgs({})).toEqual([]);
+    // A job's own image keeps its baked Playwright browsers.
+    const own = cacheMountArgs({ FLARE_CACHE_DIR: "/c" }, true).join(" ");
+    expect(own).toContain("npm_config_cache=/cache/npm");
+    expect(own).not.toContain("PLAYWRIGHT_BROWSERS_PATH");
+    expect(cacheMountArgs({ FLARE_CACHE_DIR: "/c" }).join(" ")).toContain("PLAYWRIGHT_BROWSERS_PATH=/cache/ms-playwright");
     expect(containerArgsFromEnv({ FLARE_CONTAINER_ARGS: " --user 1000:1000 " })).toEqual(["--user", "1000:1000"]);
   });
 

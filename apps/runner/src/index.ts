@@ -96,7 +96,6 @@ if (process.env["FLARE_WORK_DIR"]?.trim()) {
   if (removed > 0) console.log(JSON.stringify({ msg: "cleaned stale workspaces", root: WORK_ROOT, removed }));
 }
 ensureCacheDirs(process.env);
-const CONTAINER_ARGS = containerArgsFromEnv(process.env);
 const drain: Drain = { draining: false };
 const health = { busy: false, jobs: 0, failures: 0, lastJobAt: 0, diskLow: false, lastDiskWarn: 0 };
 const HEALTH_MS = Math.max(10, Number(process.env["FLARE_HEALTH_INTERVAL_S"] ?? "300") || 300) * 1000;
@@ -213,7 +212,7 @@ async function pollOnce(): Promise<boolean> {
     }
     const outcome = await runJob(spec, {
       defaultContainer: process.env["FLARE_DEFAULT_CONTAINER"],
-      containerArgs: CONTAINER_ARGS,
+      containerArgs: containerArgsFromEnv(process.env, Boolean(spec.container)),
       cwd: srcdir,
       env: {
         ...process.env,
