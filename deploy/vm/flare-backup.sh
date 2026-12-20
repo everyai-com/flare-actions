@@ -30,7 +30,30 @@ default_paths() {
   [ -n "$RUN_HOME" ] && echo "$RUN_HOME/flare-actions/.env"
   echo /etc/ufw /etc/ssh/sshd_config /etc/ssh/sshd_config.d
   echo /etc/fail2ban/jail.local /etc/fail2ban/jail.d
+  # Self-hosted control plane (apps/server): its env file, the forge git
+  # repos, and consistent copies of the forge SQLite files (staged
+  # below). flare.db itself is replicated by Litestream, and blobs/ is
+  # cache + artifacts (regenerable, pruned at 90 days), so both are
+  # left out here.
+  [ -e /etc/flare/env ] && echo /etc/flare/env
+  [ -d "$SERVER_DATA/git" ] && echo "$SERVER_DATA/git"
+  [ -d "$STAGE/forge" ] && echo "$STAGE/forge"
 }
+
+# Live SQLite files are not safe to copy byte-for-byte; snapshot each
+# forge coordinator DB with the online backup API into a staging dir.
+SERVER_DATA="${FLARE_SERVER_DATA:-/var/lib/flare}"
+STAGE="${FLARE_BACKUP_STAGE:-/var/tmp/flare-backup-stage}"
+stage_sqlite() {
+  rm -rf "$STAGE" && mkdir -p "$STAGE/forge"
+  [ -d "$SERVER_DATA/forge/coordinator" ] || return 0
+  command -v sqlite3 >/dev/null || { echo "sqlite3 missing: forge DBs skipped (apt install sqlite3)" >&2; return 0; }
+  for f in "$SERVER_DATA"/forge/coordinator/*.sqlite; do
+    [ -e "$f" ] || continue
+    sqlite3 "$f" ".backup '$STAGE/forge/$(basename "$f")'"
+  done
+}
+[ "${1:-}" = backup ] && stage_sqlite
 # FLARE_BACKUP_PATHS (space-separated) overrides the list, e.g. for tests.
 mapfile -t CANDIDATES < <(if [ -n "${FLARE_BACKUP_PATHS:-}" ]; then tr ' ' '\n' <<<"$FLARE_BACKUP_PATHS"; else default_paths; fi)
 PATHS=()
