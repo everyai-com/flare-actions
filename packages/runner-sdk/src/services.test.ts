@@ -3,7 +3,7 @@ import { dockerArgsForService, dockerArgsForStep } from "./services";
 
 describe("docker args", () => {
   it("puts operator flags before the image", () => {
-    expect(dockerArgsForStep("node:22", "/w", {}, [], "true", "sh", ["--user", "1000:1000"])).toEqual([
+    expect(dockerArgsForStep("node:22", "/w", { ...process.env }, [], "true", "sh", ["--user", "1000:1000"])).toEqual([
       "run", "--rm", "--user", "1000:1000", "-v", "/w:/work", "-w", "/work", "node:22", "sh", "-c", "true",
     ]);
   });

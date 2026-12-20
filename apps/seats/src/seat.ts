@@ -21,7 +21,6 @@ import {
   SEAT_SNAPSHOT_MAX_AGE_MS,
   touchSeatSnapshot,
   updateRunningJob,
-  getSetting,
   type Db,
   getSetting,
   setSetting,
