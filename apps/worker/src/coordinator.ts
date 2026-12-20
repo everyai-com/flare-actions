@@ -75,7 +75,25 @@ function embedderFor(env: WorkerEnv): ((texts: string[]) => Promise<number[][]>)
 // RepoCoordinator
 // ---------------------------------------------------------------------------
 
-export class RepoCoordinator extends DurableObject<WorkerEnv> {
+// The slice of DurableObjectState the coordinator uses. Cloudflare's
+// state is assignable; the Node host (apps/server/src/forge.ts) builds
+// one over node:sqlite with timer-backed alarms.
+export interface CoordinatorState {
+  storage: {
+    sql: SqlStore;
+    getAlarm(): Promise<number | null>;
+    setAlarm(scheduledTime: number): Promise<void>;
+    deleteAlarm(): Promise<void>;
+  };
+  waitUntil(promise: Promise<unknown>): void;
+  blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+}
+
+// Runtime-neutral coordinator object: everything RepoCoordinator did,
+// against a CoordinatorState. RepoCoordinator (the DO) delegates here.
+export class RepoCoordinatorCore {
+  private readonly ctx: CoordinatorState;
+  private readonly env: WorkerEnv;
   private readonly sql: SqlStore;
   // Isolate-scoped caches (not request state): the bound repo name, the
   // first-hydrate promise, and the feed quiet window.
@@ -83,8 +101,9 @@ export class RepoCoordinator extends DurableObject<WorkerEnv> {
   private hydrating: Promise<unknown> | null = null;
   private feedQuietUntil = 0;
 
-  constructor(ctx: DurableObjectState, env: WorkerEnv) {
-    super(ctx, env);
+  constructor(ctx: CoordinatorState, env: WorkerEnv) {
+    this.ctx = ctx;
+    this.env = env;
     this.sql = ctx.storage.sql;
     // SQLite storage is synchronous: schema setup needs no concurrency block.
     ensureIndexSchema(this.sql);
@@ -221,6 +240,63 @@ export class RepoCoordinator extends DurableObject<WorkerEnv> {
       log("error", "coordinator alarm failed", { repo, error: String(e) });
     }
     await this.rearm();
+  }
+}
+
+export class RepoCoordinator extends DurableObject<WorkerEnv> {
+  private readonly core: RepoCoordinatorCore;
+
+  constructor(ctx: DurableObjectState, env: WorkerEnv) {
+    super(ctx, env);
+    this.core = new RepoCoordinatorCore(ctx, env);
+  }
+
+  declare(repo: string, intent: Intent): Promise<DeclareResult | CoordinatorError> {
+    return this.core.declare(repo, intent);
+  }
+
+  sync(repo: string, intentId: string): Promise<string | null> {
+    return this.core.sync(repo, intentId);
+  }
+
+  heartbeat(repo: string, intentId: string, agent: string, ttlSeconds?: number): Promise<HeartbeatResult | CoordinatorError> {
+    return this.core.heartbeat(repo, intentId, agent, ttlSeconds);
+  }
+
+  reportPush(repo: string, intentId: string, input: ReportPushInput): Promise<ReportPushResult | CoordinatorError> {
+    return this.core.reportPush(repo, intentId, input);
+  }
+
+  indexPush(
+    repo: string,
+    intent: Intent,
+    input: { drift: string[]; risk: number; riskTerms: RiskTerm[] },
+  ): Promise<ReportPushResult | CoordinatorError> {
+    return this.core.indexPush(repo, intent, input);
+  }
+
+  release(repo: string, intentId: string): Promise<boolean> {
+    return this.core.release(repo, intentId);
+  }
+
+  similar(repo: string, goalText: string, limit?: number): Promise<SimilarView[]> {
+    return this.core.similar(repo, goalText, limit);
+  }
+
+  snapshot(repo: string, opts: { maxIntents?: number; forFeed?: boolean } = {}): Promise<CoordinatorSnapshot> {
+    return this.core.snapshot(repo, opts);
+  }
+
+  whatsHappening(repo: string, paths?: string[]): Promise<HappeningResult> {
+    return this.core.whatsHappening(repo, paths);
+  }
+
+  hydrate(repo: string): Promise<{ indexed: number; removed: number; edges: number; truncated: boolean }> {
+    return this.core.hydrate(repo);
+  }
+
+  alarm(): Promise<void> {
+    return this.core.alarm();
   }
 }
 
@@ -367,8 +443,22 @@ export class ForgeFeed extends DurableObject<WorkerEnv> {
 // Worker-side helpers (stream B mounts these behind its auth)
 // ---------------------------------------------------------------------------
 
+// Namespace ports: the slice of a Durable Object namespace forge calls.
+// Cloudflare's DurableObjectNamespace<T> is assignable (method syntax
+// keeps the id parameter bivariant); the Node host supplies an
+// in-process runtime (apps/server/src/forge.ts). See platform.ts.
+export type CoordinatorMethod =
+  | "declare" | "sync" | "heartbeat" | "reportPush" | "indexPush" | "release" | "similar" | "snapshot" | "whatsHappening" | "hydrate";
+export type CoordinatorStub = Pick<RepoCoordinator, CoordinatorMethod>;
+export type FeedStub = Pick<ForgeFeed, "publish" | "fetch">;
+
+export interface NamespacePort<S> {
+  idFromName(name: string): unknown;
+  get(id: unknown): S;
+}
+
 export interface CoordinatorEnv {
-  COORDINATOR: DurableObjectNamespace<RepoCoordinator>;
+  COORDINATOR: NamespacePort<CoordinatorStub>;
 }
 
 // Typed RPC facade for one repo's coordinator (repo pre-bound).
@@ -395,7 +485,7 @@ export type CoordinatorClient = ReturnType<typeof coordinatorFor>;
 // authenticates and authorizes `repo` first.
 export async function handleForgeFeedUpgrade(
   request: Request,
-  env: { FORGE_FEED: DurableObjectNamespace<ForgeFeed> },
+  env: { FORGE_FEED: NamespacePort<FeedStub> },
   repo: string,
 ): Promise<Response> {
   if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {

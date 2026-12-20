@@ -4,6 +4,7 @@
 // include them in the generated Env depending on whether `.dev.vars`
 // exists, so intersect as optional: this compiles in both cases. Run
 // `npm run types` to regenerate bindings after config changes.
+import type { CoordinatorStub, FeedStub, NamespacePort } from "./coordinator";
 import type { AnalyticsSink, BlobStore, Mailer, RunQueue, SeatQueue, SqlDatabase } from "./platform";
 
 export interface WorkerSecrets {
@@ -50,4 +51,7 @@ export interface WorkerSecrets {
 // DB, RUN_QUEUE, CACHE, EMAIL and ANALYTICS are typed as platform ports (the D1 subset the code uses) so a
 // non-Cloudflare host can supply SQLite + its own queue; the CF bindings
 // are assignable (asserted in platform.test.ts).
-export type WorkerEnv = Omit<Env, "DB" | "RUN_QUEUE" | "SEAT_QUEUE" | "CACHE" | "EMAIL" | "ANALYTICS"> & { DB: SqlDatabase; RUN_QUEUE: RunQueue; SEAT_QUEUE: SeatQueue; EMAIL?: Mailer; ANALYTICS?: AnalyticsSink } & WorkerSecrets;
+export type WorkerEnv = Omit<Env, "DB" | "RUN_QUEUE" | "SEAT_QUEUE" | "CACHE" | "EMAIL" | "ANALYTICS" | "COORDINATOR" | "FORGE_FEED"> & {
+  COORDINATOR: NamespacePort<CoordinatorStub>;
+  FORGE_FEED: NamespacePort<FeedStub>;
+  DB: SqlDatabase; RUN_QUEUE: RunQueue; SEAT_QUEUE: SeatQueue; EMAIL?: Mailer; ANALYTICS?: AnalyticsSink } & WorkerSecrets;
