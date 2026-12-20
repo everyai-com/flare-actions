@@ -114,6 +114,9 @@ export function gitFixture(): GitFixture {
         p.stderr.on("data", () => undefined);
         p.on("error", reject);
         p.on("close", () => resolve(Buffer.concat(chunks)));
+        // http-backend may exit before reading all input (e.g. a refused
+        // push): EPIPE on stdin is expected then, not a test failure.
+        p.stdin.on("error", () => undefined);
         p.stdin.end(input);
       });
       const sep = out.indexOf("\r\n\r\n");
