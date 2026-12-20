@@ -17,6 +17,7 @@ import {
   runnerGroupCacheGet,
   runnerGroupCacheSet,
   parseOpenRegistration,
+  parseSeatWakesOff,
   parseStoredBudgets,
   parseSupersedeBranchRuns,
   parseTriageWebSearch,
@@ -309,5 +310,19 @@ describe("github runner mode settings", () => {
     for (let i = 0; i < 60; i++) cache = runnerGroupCacheSet(cache, `org${i}`, "g", i, t0 + i);
     expect(Object.keys(cache)).toHaveLength(50);
     expect(cache).not.toHaveProperty("org0\0g");
+  });
+});
+
+describe("parseSeatWakesOff", () => {
+  it("accepts booleans and 1/0 spellings, defaults off", () => {
+    expect(parseSeatWakesOff(true)).toEqual({ on: true });
+    expect(parseSeatWakesOff("1")).toEqual({ on: true });
+    expect(parseSeatWakesOff("true")).toEqual({ on: true });
+    expect(parseSeatWakesOff(false)).toEqual({ on: false });
+    expect(parseSeatWakesOff("0")).toEqual({ on: false });
+    expect(parseSeatWakesOff(null)).toEqual({ on: false });
+    expect(parseSeatWakesOff(undefined)).toEqual({ on: false });
+    expect("error" in parseSeatWakesOff("maybe")).toBe(true);
+    expect("error" in parseSeatWakesOff(1)).toBe(true);
   });
 });

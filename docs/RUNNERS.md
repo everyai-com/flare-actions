@@ -205,3 +205,25 @@ Runners execute arbitrary repo code by design. Run untrusted repos on
 disposable boxes or inside `container:` jobs, scope runner tokens per
 machine (revoke in one click), and never reuse tokens across trust
 boundaries.
+
+## Seat wakes off (send every job to your own runners)
+
+> Provenance: agent-drafted; behaviour checked by `npm test` (settings.test.ts) on 2026-12-20.
+
+By default, a queued job with no labels (or only `linux`) and no
+`container:`/`services:` also wakes a managed seat, so it races any
+external runner whose labels match (e.g. a VM pool advertising
+`linux,x64,...`). To make external pull runners take every job, an admin
+turns seat wakes off:
+
+```sh
+curl -X POST "$FLARE_ACTIONS_URL/v1/admin/settings" \
+  -H "Authorization: Bearer $FLARE_ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"seatWakesOff": true}'
+```
+
+Stored in D1 as `seat_wakes_off` (default off; audited as
+`settings.seat_wakes_off`). It gates `wakeSeat`, which every wake path
+uses (dispatch, webhook, promote, retry, rerun, stranded-job sweep).
+Jobs already handed to a seat finish normally. Make sure a runner whose
+labels cover your jobs is online first, or jobs stay queued.
