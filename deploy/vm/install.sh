@@ -64,11 +64,23 @@ sed -e "s|^User=dev|User=$RUN_USER|" -e "s|^Group=dev|Group=$RUN_USER|" \
 write /usr/local/bin/flare-prune 755 < "$HERE/flare-prune.sh"
 write /etc/systemd/system/flare-prune.service 644 < "$HERE/flare-prune.service"
 write /etc/systemd/system/flare-prune.timer 644 < "$HERE/flare-prune.timer"
+write /usr/local/bin/flare-backup 755 < "$HERE/flare-backup.sh"
+sed -e "s|^ExecStart=.*|Environment=FLARE_RUN_USER=$RUN_USER\nExecStart=/usr/local/bin/flare-backup backup|" \
+    "$HERE/flare-backup.service" | write /etc/systemd/system/flare-backup.service 644
+write /etc/systemd/system/flare-backup.timer 644 < "$HERE/flare-backup.timer"
 
 [ -f "$REPO/.env" ] || echo "warning: $REPO/.env missing — add FLARE_ACTIONS_URL + RUNNER_TOKEN (chmod 600) or pair with npm run runner -- --pair <CODE>" >&2
 
 run systemctl daemon-reload
 run systemctl enable --now flare-prune.timer
+# Off-VM config backups need R2 creds + a restic password; opt in by creating
+# /etc/flare-runner/backup.env (see deploy/vm/backup.env.example and BACKUP.md).
+if [ -f /etc/flare-runner/backup.env ]; then
+  command -v restic >/dev/null || run apt-get install -y restic
+  run systemctl enable --now flare-backup.timer
+else
+  echo "backups off: create /etc/flare-runner/backup.env (deploy/vm/BACKUP.md) and re-run"
+fi
 for i in $(seq 1 "$SEATS"); do run systemctl enable flare-runner@"$i"; run systemctl restart flare-runner@"$i"; done
 # Seats beyond the new count (host shrank or --seats lowered) drain + stop.
 for unit in $(systemctl list-units --plain --no-legend 'flare-runner@*' 2>/dev/null | awk '{print $1}'); do

@@ -21,3 +21,8 @@
 - **Health.** Every `FLARE_HEALTH_INTERVAL_S` (300) a `runner health` JSON line (busy, draining, jobs, failures, last job, disk, RSS) goes to journald under `flare-runner-<seat>`.
 
 All of these knobs are opt-in env vars: a Mac runner without them behaves exactly as before.
+
+## Backups
+
+Nightly encrypted config backups to R2 (restic), opt-in via
+`/etc/flare-runner/backup.env`: see [BACKUP.md](BACKUP.md).
