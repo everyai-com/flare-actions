@@ -1,0 +1,12 @@
+[Unit]
+Description=Back up Flare runner VM config to R2 (restic)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/flare-runner/backup.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/flare-backup backup
+SyslogIdentifier=flare-backup
+Nice=10
+IOSchedulingClass=idle

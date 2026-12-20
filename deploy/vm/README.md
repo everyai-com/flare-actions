@@ -22,3 +22,8 @@
 - **Down alerts.** At start and on each health beat a seat POSTs `/v1/runners/heartbeat` as `<hostname>/<seat>` (`FLARE_SEAT` = the systemd instance; override the host with `FLARE_HOST`), including any low disk paths. The worker's per-minute cron (production only, `presence.ts`) sends one message through the run-notification path (email to dashboard users via `NOTIFY_FROM_EMAIL`/`notify_from_email`, plus `notify_webhook_url` when set) per change: a seat quiet 11+ min, every seat on a host quiet 16+ min (VM down), a seat on low disk, and each recovery. `GET /v1/runners` lists seats. Seats not seen for 7 days are forgotten. Provenance: agent-drafted; state machine covered by `presence.test.ts` (2026-12-20), not yet run against the VM.
 
 All of these knobs are opt-in env vars: a Mac runner without them behaves exactly as before.
+
+## Backups
+
+Nightly encrypted config backups to R2 (restic), opt-in via
+`/etc/flare-runner/backup.env`: see [BACKUP.md](BACKUP.md).
