@@ -289,6 +289,24 @@ export const SCHEMA_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_attempts_tournament ON attempts(tournament_id)`,
   `CREATE INDEX IF NOT EXISTS idx_attempts_polled ON attempts(polled_at)`,
+  `CREATE TABLE IF NOT EXISTS runner_presence (
+    id TEXT PRIMARY KEY,
+    host TEXT NOT NULL,
+    seat TEXT NOT NULL,
+    version TEXT NOT NULL DEFAULT '',
+    labels TEXT NOT NULL DEFAULT '[]',
+    busy INTEGER NOT NULL DEFAULT 0,
+    disk_low TEXT NOT NULL DEFAULT '[]',
+    last_seen_at TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'up',
+    disk_state TEXT NOT NULL DEFAULT 'ok',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_runner_presence_host ON runner_presence(host)`,
+  `CREATE TABLE IF NOT EXISTS runner_hosts (
+    host TEXT PRIMARY KEY,
+    state TEXT NOT NULL DEFAULT 'up'
+  )`,
   `CREATE INDEX IF NOT EXISTS idx_ledger_tournament ON ledger(tournament_id)`,
   `CREATE TABLE IF NOT EXISTS pairing_codes (
     code_hash TEXT PRIMARY KEY,

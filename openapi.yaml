@@ -20,6 +20,8 @@ info:
 servers:
   - url: https://flare-actions.everyai-com.workers.dev
 tags:
+  - name: runners
+    description: Runner seat presence and down alerts
   - name: runs
     description: Run lifecycle, digests, waits, cancellation
   - name: jobs
@@ -1901,6 +1903,85 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+  /v1/runners/heartbeat:
+    post:
+      tags: [runners]
+      operationId: runnerPresence
+      summary: Report seat presence (host/seat, version, busy, low-disk paths) for down alerts
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [host, seat]
+              properties:
+                host: { type: string, pattern: '^[A-Za-z0-9._-]{1,64}$' }
+                seat: { type: string, pattern: '^[A-Za-z0-9._-]{1,64}$' }
+                version: { type: string }
+                labels: { type: array, items: { type: string } }
+                busy: { type: boolean }
+                diskLow:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      path: { type: string }
+                      freeGb: { type: number }
+      responses:
+        '200':
+          description: Recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        '400':
+          description: Invalid body
+        '401':
+          description: Missing or invalid runner token
+  /v1/runners:
+    get:
+      tags: [runners]
+      operationId: listRunnerPresence
+      summary: Runner seats with last check-in, alert state, and low-disk paths
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Seats
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runners]
+                properties:
+                  runners:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        host: { type: string }
+                        seat: { type: string }
+                        version: { type: string }
+                        labels: { type: array, items: { type: string } }
+                        busy: { type: boolean }
+                        diskLow:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              path: { type: string }
+                              freeGb: { type: number }
+                        lastSeenAt: { type: string, format: date-time }
+                        state: { type: string, enum: [up, quiet] }
+                        diskState: { type: string, enum: [ok, low] }
+        '401':
+          description: Missing or invalid token
   /v1/bottlenecks:
     get:
       tags: [analytics]

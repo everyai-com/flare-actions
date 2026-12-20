@@ -119,6 +119,7 @@ import {
   validateSecretValue,
 } from "./secrets";
 import { SETTING_KEYS, isBadgeHiddenRepo, parseAiGatewayId, parseBadgeHiddenRepos, parseBudgetMinutes, parseBudgetMode, parseBudgetKillMultiplier, parseFairSharePerRepo, parseFairSharePerAgent, parseAgentTag, parseGithubRunnerLabels, parseGithubRunnerMode, parseHealOnFailure, parseMcpWriteConfirm, parseOpenRegistration, parseSeatWakesOff, parseRunnerGroupCache, parseStoredBudgets, parseSupersedeBranchRuns, parseTriageWebSearch, runnerGroupCacheGet, runnerGroupCacheSet, validateBillingApiToken, validateCloudEntitlements, validateCloudMetering, validateCloudflareAccountId, validateGithubRunnerGroupName, validateNotifyFromEmail, validateNotifyMode, validateNotifyWebhookUrl, validateRunnerVersion, validateTriageModel, validateTurnstileSecretKey, validateTurnstileSiteKey, validateWebhookSecret } from "./settings";
+import { listPresence, parsePresenceBody, presenceTick, recordPresence } from "./presence";
 import {
   addAllowedUser,
   beginOAuth,
@@ -3296,6 +3297,39 @@ export default {
         await touchJob(env.DB, job.id);
         return json({ ok: true });
       }
+      if (request.method === "POST" && url.pathname === "/v1/runners/heartbeat") {
+        const ident = await requireScope(request, env, "run");
+        if (!ident) return json({ error: "unauthorized" }, 401);
+        let body: unknown;
+        try {
+          body = await request.json();
+        } catch {
+          return json({ error: "body must be JSON" }, 400);
+        }
+        const parsed = parsePresenceBody(body);
+        if (typeof parsed === "string") return json({ error: parsed }, 400);
+        await recordPresence(env.DB, parsed, new Date().toISOString());
+        return json({ ok: true });
+      }
+      if (request.method === "GET" && url.pathname === "/v1/runners") {
+        const ident = await requireScope(request, env, "read");
+        if (!ident) return json({ error: "unauthorized" }, 401);
+        const rows = await listPresence(env.DB);
+        return json({
+          runners: rows.map((r) => ({
+            id: r.id,
+            host: r.host,
+            seat: r.seat,
+            version: r.version,
+            labels: safeJsonArray(r.labels),
+            busy: r.busy === 1,
+            diskLow: safeJsonArray(r.disk_low),
+            lastSeenAt: r.last_seen_at,
+            state: r.state,
+            diskState: r.disk_state,
+          })),
+        });
+      }
       const rerunMatch = /^\/v1\/runs\/([^/]+)\/jobs\/([^/]+)\/rerun$/.exec(url.pathname);
       if (request.method === "POST" && rerunMatch) {
         const ident = await requireScope(request, env, "run");
@@ -4883,6 +4917,21 @@ export default {
           log("warn", "scheduled dispatch failed", { scheduleId: s.id, error: String(err) });
         }
       }
+      // Runner presence: one alert per seat/host/disk state change.
+      try {
+        const { alerts } = await presenceTick(env.DB, now.getTime(), async (a) => {
+          await notifyMessage(env.DB, env, {
+            subject: a.subject,
+            text: a.text,
+            html: `<p>${a.text.replace(/[<>&]/g, "")}</p>`,
+            auditTag: `runner.${a.kind}`,
+            auditTarget: a.target,
+          });
+        });
+        if (alerts > 0) log("info", "runner presence alerts", { alerts });
+      } catch (err) {
+        log("warn", "runner presence tick failed", { error: String(err) });
+      }
       // Stranded-job re-wake: a seat wake lost anywhere (queue drop,
       // seats outage, deploy gap) must never leave a job queued forever
       // — that stranded ~5k jobs in Dec 2026. Bounded per tick.
@@ -5020,3 +5069,12 @@ export default {
     }
   },
 };
+
+function safeJsonArray(raw: string): unknown[] {
+  try {
+    const v: unknown = JSON.parse(raw);
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
