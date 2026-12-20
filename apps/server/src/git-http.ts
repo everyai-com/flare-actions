@@ -100,6 +100,9 @@ export async function handleGitRequest(
   if (req.headers["git-protocol"]) env.GIT_PROTOCOL = String(req.headers["git-protocol"]);
 
   const child = spawn("git", ["http-backend"], { env, stdio: ["pipe", "pipe", "pipe"] });
+  // The backend may exit before draining the request (bad pack, refused
+  // push): an EPIPE on its stdin is expected then, never a crash.
+  child.stdin.on("error", () => undefined);
   req.pipe(child.stdin);
   let stderr = "";
   child.stderr.on("data", (c: Buffer) => (stderr += c.toString()).length > 4096 && (stderr = stderr.slice(-4096)));

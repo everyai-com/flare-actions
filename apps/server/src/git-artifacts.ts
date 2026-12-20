@@ -54,6 +54,7 @@ export function runGit(args: string[], opts: { cwd?: string; input?: Buffer; env
         resolve({ code, stdout: stdout ?? Buffer.alloc(0), stderr: String(stderr ?? "") });
       },
     );
+    child.stdin?.on("error", () => undefined);
     if (opts.input) child.stdin?.end(opts.input);
   });
 }
