@@ -10,6 +10,7 @@ RUN npm ci --ignore-scripts && node apps/server/build.mjs
 FROM node:22-slim
 WORKDIR /app
 COPY --from=build /src/apps/server/dist ./
+RUN mkdir -p /data && chown node:node /data
 USER node
 ENV PORT=8787 FLARE_DB_PATH=/data/flare.db NODE_ENV=production
 VOLUME ["/data"]
