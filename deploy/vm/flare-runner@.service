@@ -21,6 +21,7 @@ Environment="FLARE_CONTAINER_ARGS=--user 1000:1000 -e HOME=/tmp --memory 6g --cp
 EnvironmentFile=-/etc/flare-runner/runner.env
 # Per-seat job root, wiped on start so a crash never leaks checkouts.
 Environment=FLARE_WORK_DIR=/var/lib/flare/work/%i
+Environment=FLARE_SEAT=%i
 # node directly (not `npm run`) so SIGTERM reaches the runner: the first
 # signal drains (finish the running job, claim nothing new).
 ExecStart=/usr/bin/env node --experimental-strip-types apps/runner/src/index.ts

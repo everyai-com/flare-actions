@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { arch, platform, tmpdir } from "node:os";
+import { arch, hostname, platform, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   assertSafeTar,
@@ -98,6 +98,16 @@ if (process.env["FLARE_WORK_DIR"]?.trim()) {
 ensureCacheDirs(process.env);
 const drain: Drain = { draining: false };
 const health = { busy: false, jobs: 0, failures: 0, lastJobAt: 0, diskLow: false, lastDiskWarn: 0 };
+// Presence identity: <hostname>/<seat>. FLARE_SEAT comes from the
+// systemd instance (flare-runner@%i); standalone runners use "1".
+const PRESENCE_HOST = (process.env["FLARE_HOST"]?.trim() || hostname()).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 64) || "host";
+const PRESENCE_SEAT = (process.env["FLARE_SEAT"]?.trim() || "1").replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 64) || "1";
+function beat(): void {
+  const disk = diskVerdict(process.env, WORK_ROOT);
+  void client
+    .sendPresence({ host: PRESENCE_HOST, seat: PRESENCE_SEAT, version: RUNNER_VERSION, labels: LABELS, busy: health.busy, diskLow: disk.low })
+    .catch(() => false);
+}
 const HEALTH_MS = Math.max(10, Number(process.env["FLARE_HEALTH_INTERVAL_S"] ?? "300") || 300) * 1000;
 
 async function pollOnce(): Promise<boolean> {
@@ -261,7 +271,9 @@ async function pollOnce(): Promise<boolean> {
 
 async function main(): Promise<void> {
   installDrain(drain, () => health.busy, (code) => process.exit(code));
+  beat();
   const healthTimer = setInterval(() => {
+    beat();
     console.log(JSON.stringify({ msg: "runner health", version: RUNNER_VERSION, labels: LABELS, busy: health.busy, draining: drain.draining, jobs: health.jobs, failures: health.failures, lastJobAt: health.lastJobAt ? new Date(health.lastJobAt).toISOString() : null, diskLow: health.diskLow, rssMb: Math.round(process.memoryUsage().rss / 1048576) }));
   }, HEALTH_MS);
   healthTimer.unref();

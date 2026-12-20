@@ -1133,6 +1133,28 @@ export class FlareClient {
     return (await res.json()) as { ok: boolean; cancelled: boolean };
   }
 
+  // Seat presence for down alerts (POST /v1/runners/heartbeat). Never
+  // throws: presence is advisory and must not disturb polling.
+  async sendPresence(p: {
+    host: string;
+    seat: string;
+    version: string;
+    labels: string[];
+    busy: boolean;
+    diskLow: Array<{ path: string; freeGb: number }>;
+  }): Promise<boolean> {
+    try {
+      const res = await this.call("/v1/runners/heartbeat", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(p),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
   // Liveness proof while a job runs: servers requeue running jobs that
   // go quiet past the stale horizon, so call this about every minute.
   async heartbeat(runId: string, jobId: string): Promise<void> {
