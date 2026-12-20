@@ -264,7 +264,7 @@ import http from "isomorphic-git/http/web";
 import { MemoryFS } from "./memory-fs";
 import { registerTrainDispatch, runTrainTick } from "./train-workflow";
 import { cronMatches, validateCron } from "./cron";
-import { reportJobCheck } from "./checks";
+import { PUBLIC_ORIGIN_KEY, reportJobCheck } from "./checks";
 import {
   evaluateDurationMonitors,
   evaluateResultMonitors,
@@ -1059,6 +1059,20 @@ async function wakeSeat(env: WorkerEnv, jobId: string): Promise<void> {
   }
 }
 
+// Isolate cache (not request state): the origin last written, so each
+// isolate writes the setting at most once per distinct origin.
+let recordedOrigin: string | null = null;
+
+async function recordPublicOrigin(db: D1Database, origin: string): Promise<void> {
+  if (recordedOrigin === origin || !origin.startsWith("https://")) return;
+  try {
+    if ((await getSetting(db, PUBLIC_ORIGIN_KEY)) !== origin) await setSetting(db, PUBLIC_ORIGIN_KEY, origin);
+    recordedOrigin = origin;
+  } catch (err) {
+    log("warn", "public origin record failed", { error: String(err) });
+  }
+}
+
 async function handleWebhook(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
   try {
     const secret = await getWebhookSecret(env);
@@ -1076,6 +1090,9 @@ async function handleWebhook(request: Request, env: WorkerEnv, ctx: ExecutionCon
       secret,
     );
     if (!valid) return json(apiError("bad_signature", "invalid signature"), 401);
+    // Record our public origin for seat-posted job status links. A
+    // signed webhook proves the request reached the real deployment.
+    ctx.waitUntil(recordPublicOrigin(env.DB, new URL(request.url).origin));
 
     // Idempotency: GitHub retries (and manual redeliveries) reuse the
     // delivery UUID. First claim wins; a duplicate is acknowledged.
