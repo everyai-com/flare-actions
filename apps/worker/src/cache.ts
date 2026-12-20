@@ -1,5 +1,6 @@
 // R2-backed build cache: runners PUT tarballs under content keys and
 // GET them back on later runs. Zero egress inside Cloudflare.
+import type { BlobStore } from "./platform";
 import type { Db } from "./db";
 import {
   CACHE_KEY_RE as PARITY_CACHE_KEY_RE,
@@ -25,7 +26,7 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
-export async function handleCachePut(bucket: R2Bucket | undefined, key: string, request: Request): Promise<Response> {
+export async function handleCachePut(bucket: BlobStore | undefined, key: string, request: Request): Promise<Response> {
   if (!CACHE_KEY_RE.test(key)) return json({ error: "invalid cache key" }, 400);
   if (!bucket) return json({ error: "cache storage not configured" }, 501);
   if (!request.body) return json({ error: "empty body" }, 400);
@@ -38,7 +39,7 @@ export async function handleCachePut(bucket: R2Bucket | undefined, key: string, 
 }
 
 export async function handleCacheGet(
-  bucket: R2Bucket | undefined,
+  bucket: BlobStore | undefined,
   key: string,
   restoreKeys: string[] = [],
 ): Promise<Response> {
@@ -94,7 +95,7 @@ export function pickNewestCacheHit(objects: { key: string; uploaded: Date }[]): 
 
 // Newest entry whose key starts with prefix, or null. One bounded
 // list call (1000 objects).
-export async function findCachePrefixHit(bucket: R2Bucket, prefix: string): Promise<string | null> {
+export async function findCachePrefixHit(bucket: BlobStore, prefix: string): Promise<string | null> {
   const listed = await bucket.list({ prefix: `cache/${prefix}`, limit: 1000 });
   return pickNewestCacheHit(listed.objects);
 }
@@ -109,7 +110,7 @@ export interface CacheEntry {
 // Keys are opaque content hashes, so listing leaks no repo internals;
 // still admin-only because purge shares the surface.
 export async function listCacheEntries(
-  bucket: R2Bucket | undefined,
+  bucket: BlobStore | undefined,
   prefix: string,
   limit: number,
 ): Promise<CacheEntry[] | null> {
@@ -132,7 +133,7 @@ export async function listCacheEntries(
 // Admin purge: delete every entry under a prefix, bounded per call
 // (huge prefixes take repeated calls; the response says so).
 export async function purgeCachePrefix(
-  bucket: R2Bucket | undefined,
+  bucket: BlobStore | undefined,
   prefix: string,
   limit = 1000,
 ): Promise<{ deleted: number; truncated: boolean } | null> {
