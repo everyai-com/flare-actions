@@ -1,0 +1,60 @@
+# Self-hosted server: build the image on every main push (tag = commit
+# sha, immutable), push it to GHCR, and optionally deploy it to the VM.
+# The deploy job runs only on manual dispatch and only when the VM
+# secrets exist (FLARE_VM_HOST, FLARE_VM_USER, FLARE_VM_SSH_KEY,
+# FLARE_VM_KNOWN_HOSTS); without them it skips. The VM side is
+# deploy/server/deploy.sh: health-gated, rolls back on failure.
+name: server-image
+
+on:
+  push:
+    branches: [main]
+    paths: ["apps/**", "packages/**", "package-lock.json", "deploy/server/**"]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy the built image to the VM
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      image: ${{ steps.ref.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: ref
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/server:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - run: docker build -f apps/server/Dockerfile -t "${{ steps.ref.outputs.image }}" .
+      # Smoke the image before publishing: boots, migrates, answers /healthz.
+      - run: |
+          docker run -d --name smoke -e SECRETS_KEY="$(openssl rand -base64 32)" -e FLARE_CRON=0 -p 8787:8787 "${{ steps.ref.outputs.image }}"
+          for i in $(seq 1 30); do curl -fsS localhost:8787/healthz && exit 0; sleep 1; done
+          docker logs smoke; exit 1
+      - run: docker push "${{ steps.ref.outputs.image }}"
+
+  deploy:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    env:
+      HAS_VM: ${{ secrets.FLARE_VM_HOST != '' }}
+    steps:
+      - if: env.HAS_VM != 'true'
+        run: echo "FLARE_VM_* secrets are not set; skipping deploy."
+      - if: env.HAS_VM == 'true'
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.FLARE_VM_SSH_KEY }}" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.FLARE_VM_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          ssh "${{ secrets.FLARE_VM_USER }}@${{ secrets.FLARE_VM_HOST }}" \
+            sudo /usr/local/bin/flare-deploy "${{ needs.build.outputs.image }}"

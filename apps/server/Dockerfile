@@ -7,7 +7,16 @@ COPY apps ./apps
 COPY packages ./packages
 RUN npm ci --ignore-scripts && node apps/server/build.mjs
 
+# Docker CLI (client only, static) for seats: the server drives job
+# containers through the docker-proxy service, never the raw socket.
+FROM node:22-slim AS dockercli
+ARG DOCKER_VERSION=27.5.1
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+  && curl -fsSL "https://download.docker.com/linux/static/stable/x86_64/docker-${DOCKER_VERSION}.tgz" \
+     | tar -xz -C /tmp docker/docker
+
 FROM node:22-slim
+COPY --from=dockercli /tmp/docker/docker /usr/local/bin/docker
 # git: the Artifacts store (bare repos + smart HTTP via git http-backend).
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app

@@ -1,22 +1,46 @@
-# docker compose -f apps/server/compose.yaml up -d
-# Secrets come from /etc/flare/env (0600): SECRETS_KEY (required),
-# GITHUB_WEBHOOK_SECRET, GITHUB_APP_ID, GITHUB_PRIVATE_KEY, PUBLIC_URL, ...
+# Self-hosted Flare control plane. Deployed by deploy/server/deploy.sh,
+# which pins FLARE_IMAGE to an immutable tag and health-gates the
+# restart. Secrets: /etc/flare/env (0600): SECRETS_KEY (required),
+# GITHUB_WEBHOOK_SECRET, GITHUB_APP_ID, GITHUB_PRIVATE_KEY, PUBLIC_URL,
+# FLARE_SEAT_IMAGE (pinned), SMTP_*, ...
+# Paths are overridable (FLARE_ENV_FILE, FLARE_DATA_DIR, FLARE_BACKUP_ENV)
+# for drills on a scratch host.
 services:
   flare:
-    build:
-      context: ../..
-      dockerfile: apps/server/Dockerfile
-    image: flare-server:local
+    image: ${FLARE_IMAGE:?set FLARE_IMAGE to an immutable tag (deploy.sh does)}
     restart: unless-stopped
-    env_file: /etc/flare/env
+    env_file: ${FLARE_ENV_FILE:-/etc/flare/env}
+    environment:
+      FLARE_DB_PATH: /data/flare.db
+      # Seats talk to the allowlist proxy, never to /var/run/docker.sock.
+      DOCKER_HOST: tcp://docker-proxy:2375
     ports:
-      - "127.0.0.1:8787:8787" # Caddy terminates TLS in front
+      - "127.0.0.1:${FLARE_PORT:-8787}:8787" # Caddy terminates TLS in front
     volumes:
       # Bind mount (not a named volume) so host backups see the files:
       # flare-backup snapshots git/ and forge/ with restic.
-      - /var/lib/flare:/data
-    # node:22-slim runs as uid 1000; /var/lib/flare must be writable by it.
+      - ${FLARE_DATA_DIR:-/var/lib/flare}:/data
+    # node:22-slim runs as uid 1000; the data dir must be writable by it.
     user: "1000:1000"
+    depends_on: [docker-proxy]
+    networks: [internal, default]
+
+  # The only container with the Docker socket. Allows the seat lifecycle
+  # (create/start/stop/wait/exec/delete) on flare.seat=1 containers of
+  # FLARE_SEAT_IMAGE, and refuses privileged, host mounts, devices, added
+  # capabilities and host namespaces (apps/server/src/docker-proxy.ts).
+  # Not published: reachable only on the internal network.
+  docker-proxy:
+    image: ${FLARE_IMAGE}
+    restart: unless-stopped
+    command: ["node", "docker-proxy.mjs"]
+    env_file: ${FLARE_ENV_FILE:-/etc/flare/env}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    # Root only to open the socket (root:docker 0660); it runs no jobs.
+    user: "0:0"
+    read_only: true
+    networks: [internal]
 
   # Continuous SQLite replication to R2 (see litestream.yml). Restore:
   #   docker compose run --rm litestream restore -if-replica-exists /data/flare.db
@@ -24,11 +48,15 @@ services:
     image: litestream/litestream:0.3.13
     restart: unless-stopped
     command: replicate
-    env_file: /etc/flare-runner/backup.env
+    env_file: ${FLARE_BACKUP_ENV:-/etc/flare-runner/backup.env}
     environment:
       R2_BUCKET: ${R2_BUCKET:-flare-actions-cache}
       FLARE_BACKUP_HOST: ${FLARE_BACKUP_HOST:-flare-vm}
     volumes:
-      - /var/lib/flare:/data
+      - ${FLARE_DATA_DIR:-/var/lib/flare}:/data
       - ./litestream.yml:/etc/litestream.yml:ro
     user: "1000:1000"
+
+networks:
+  internal:
+    internal: true
