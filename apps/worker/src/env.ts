@@ -4,7 +4,7 @@
 // include them in the generated Env depending on whether `.dev.vars`
 // exists, so intersect as optional: this compiles in both cases. Run
 // `npm run types` to regenerate bindings after config changes.
-import type { RunQueue, SqlDatabase } from "./platform";
+import type { BlobStore, RunQueue, SqlDatabase } from "./platform";
 
 export interface WorkerSecrets {
   GITHUB_WEBHOOK_SECRET?: string;
@@ -39,14 +39,15 @@ export interface WorkerSecrets {
   // Env-only by design — never a D1 setting — so self-hosted deploys
   // can never be paywalled by accident. See cloud.ts / docs/HOSTED.md.
   FLARE_CLOUD?: string;
-  // R2 bucket for cache + artifacts; absent on forks that skipped it.
-  CACHE?: R2Bucket;
+  // Blob store for cache + artifacts + sources (R2 on Cloudflare, the
+  // filesystem on Node); absent on forks that skipped it.
+  CACHE?: BlobStore;
   // No seats binding here by design: wakes travel over the SEAT_QUEUE
   // producer (a plain queue binding like RUN_QUEUE), so the main worker
   // never couples — at deploy or runtime — to the seats worker.
 }
 
-// DB and RUN_QUEUE are typed as platform ports (the D1 subset the code uses) so a
+// DB, RUN_QUEUE and CACHE are typed as platform ports (the D1 subset the code uses) so a
 // non-Cloudflare host can supply SQLite + its own queue; the CF bindings
 // are assignable (asserted in platform.test.ts).
-export type WorkerEnv = Omit<Env, "DB" | "RUN_QUEUE"> & { DB: SqlDatabase; RUN_QUEUE: RunQueue } & WorkerSecrets;
+export type WorkerEnv = Omit<Env, "DB" | "RUN_QUEUE" | "CACHE"> & { DB: SqlDatabase; RUN_QUEUE: RunQueue } & WorkerSecrets;
