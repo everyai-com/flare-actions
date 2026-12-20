@@ -4787,7 +4787,7 @@ export default {
     }
   },
 
-  async queue(batch: MessageBatch<QueueJobMessage | Record<string, unknown>>, env: WorkerEnv): Promise<void> {
+  async queue(batch: MessageBatch<unknown>, env: WorkerEnv): Promise<void> {
     await ensureSchema(env.DB);
     for (const msg of batch.messages) {
       const body: unknown = msg.body;

@@ -2,11 +2,12 @@
 // existing Worker fetch handler unchanged over node:http, with the
 // platform ports (apps/worker/src/platform.ts) backed by Node:
 //   DB          → SqliteD1 (node:sqlite, migrations applied at boot)
-//   RUN_QUEUE   → in-process no-op sender (runners pull from the DB;
-//                 the CF consumer only logs) — DB queue lands in task 9
+//   RUN_QUEUE   → DbQueue (node_queue table + DLQ), drained every 2s
+//                 into the Worker's queue() handler
 //   CACHE       → FsBlobStore under FLARE_BLOB_DIR (cache, artifacts,
 //                 sources, test reports)
-//   cron        → in-process minute tick calling the Worker's scheduled()
+//   cron        → minute tick calling the Worker's scheduled(), run
+//                 only by the holder of the `cron` lease (multi-process safe)
 // Durable Objects, Workflows, Artifacts, Email, AI, Analytics are unset
 // (forge deferred; the rest already degrade to skip).
 //
@@ -18,6 +19,8 @@ import worker from "../../worker/src/index.ts";
 import type { WorkerEnv } from "../../worker/src/env.ts";
 import { SqliteD1, applyMigrations } from "./sqlite.ts";
 import { FsBlobStore } from "./blobs.ts";
+import { DbQueue, acquireLease, ensureNodeTables } from "./queue.ts";
+import { randomUUID } from "node:crypto";
 
 export interface ServerConfig {
   port: number;
@@ -67,13 +70,7 @@ function nodeContext(tasks: BackgroundTasks): ExecutionContext {
 // Build the Worker env from Node adapters. The object literal is checked
 // against the subset of WorkerEnv the Node host provides; the rest of the
 // bindings are optional at runtime (the worker guards each one).
-export function buildEnv(cfg: ServerConfig, db: SqliteD1): WorkerEnv {
-  const runQueue = {
-    async send(msg: unknown): Promise<void> {
-      log("info", "dispatch confirmed", { msg });
-    },
-    async sendBatch(): Promise<void> {},
-  };
+export function buildEnv(cfg: ServerConfig, db: SqliteD1, runQueue: DbQueue): WorkerEnv {
   const env: Partial<WorkerEnv> & Record<string, unknown> = {
     DB: db,
     RUN_QUEUE: runQueue,
@@ -147,7 +144,9 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
   const db = new SqliteD1(cfg.dbPath);
   const applied = applyMigrations(db, cfg.migrationsDir);
   if (applied.length) log("info", "migrations applied", { count: applied.length });
-  const env = buildEnv(cfg, db);
+  ensureNodeTables(db);
+  const runQueue = new DbQueue(db, "flare-actions-runs");
+  const env = buildEnv(cfg, db, runQueue);
   const tasks = new BackgroundTasks();
   const ctx = nodeContext(tasks);
 
@@ -168,15 +167,40 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
   });
   server.listen(cfg.port);
 
-  // Single-process leader: one minute tick, never overlapping.
+  // Queue consumer: same batch size and retry budget as wrangler.jsonc
+  // (10 per batch, 3 retries, then the DLQ table).
+  let draining = false;
+  const consumer = setInterval(() => {
+    if (draining) return;
+    draining = true;
+    runQueue
+      .consume(async (messages) => {
+        const batch: MessageBatch<unknown> = {
+          queue: runQueue.name,
+          messages,
+          metadata: { metrics: { backlogCount: messages.length, backlogBytes: 0 } },
+          ackAll: () => messages.forEach((m) => m.ack()),
+          retryAll: (o) => messages.forEach((m) => m.retry(o)),
+        };
+        await worker.queue(batch, env);
+      })
+      .catch((err: unknown) => log("error", "queue drain failed", { error: String(err) }))
+      .finally(() => (draining = false));
+  }, 2_000);
+
+  // Cron: every process ticks, only the `cron` lease holder runs it.
+  const holder = randomUUID();
   let ticking = false;
   const timer = cfg.cron
     ? setInterval(() => {
         if (ticking) return;
         ticking = true;
-        const controller = { cron: "* * * * *", scheduledTime: Date.now(), noRetry() {} };
-        worker
-          .scheduled(controller as ScheduledController, env, ctx)
+        const run = async (): Promise<void> => {
+          if (!(await acquireLease(db, "cron", holder, 90_000))) return;
+          const controller = { cron: "* * * * *", scheduledTime: Date.now(), noRetry() {} };
+          await worker.scheduled(controller as ScheduledController, env, ctx);
+        };
+        run()
           .catch((err: unknown) => log("error", "cron tick failed", { error: String(err) }))
           .finally(() => (ticking = false));
       }, 60_000)
@@ -189,6 +213,7 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
     },
     async close() {
       if (timer) clearInterval(timer);
+      clearInterval(consumer);
       await new Promise<void>((r) => server.close(() => r()));
       await tasks.drain();
       db.close();
