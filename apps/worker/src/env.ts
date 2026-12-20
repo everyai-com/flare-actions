@@ -51,7 +51,9 @@ export interface WorkerSecrets {
 // DB, RUN_QUEUE, CACHE, EMAIL and ANALYTICS are typed as platform ports (the D1 subset the code uses) so a
 // non-Cloudflare host can supply SQLite + its own queue; the CF bindings
 // are assignable (asserted in platform.test.ts).
-export type WorkerEnv = Omit<Env, "DB" | "RUN_QUEUE" | "SEAT_QUEUE" | "CACHE" | "EMAIL" | "ANALYTICS" | "COORDINATOR" | "FORGE_FEED"> & {
+export type WorkerEnv = Omit<Env, "DB" | "RUN_QUEUE" | "SEAT_QUEUE" | "CACHE" | "EMAIL" | "ANALYTICS" | "COORDINATOR" | "FORGE_FEED" | "ARTIFACTS_NAMESPACE"> & {
+  // Widened from the wrangler var literal: the Node host names its own.
+  ARTIFACTS_NAMESPACE?: string;
   COORDINATOR: NamespacePort<CoordinatorStub>;
   FORGE_FEED: NamespacePort<FeedStub>;
   DB: SqlDatabase; RUN_QUEUE: RunQueue; SEAT_QUEUE: SeatQueue; EMAIL?: Mailer; ANALYTICS?: AnalyticsSink } & WorkerSecrets;

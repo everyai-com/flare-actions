@@ -35,6 +35,8 @@ import { smtpConfigFromEnv, smtpMailer } from "./mail.ts";
 import { SqliteAnalytics, ensureAnalyticsTable } from "./analytics.ts";
 import { SeatPool, seatPoolConfigFromEnv } from "./seats.ts";
 import { ForgeRuntime, UPGRADE_TICKET_HEADER } from "./forge.ts";
+import { GitArtifacts } from "./git-artifacts.ts";
+import { handleGitRequest, isGitRequest } from "./git-http.ts";
 import { WebSocketServer } from "ws";
 import { randomUUID } from "node:crypto";
 
@@ -44,6 +46,8 @@ export interface ServerConfig {
   blobDir: string;
   // Forge coordinator object files (one SQLite file per repo).
   forgeDir?: string;
+  // Bare git repos for the Artifacts namespace (forge, tournaments).
+  gitDir?: string;
   migrationsDir: string;
   publicUrl: string | undefined;
   secrets: Record<string, string | undefined>;
@@ -88,13 +92,15 @@ function nodeContext(tasks: BackgroundTasks): ExecutionContext {
 // Build the Worker env from Node adapters. The object literal is checked
 // against the subset of WorkerEnv the Node host provides; the rest of the
 // bindings are optional at runtime (the worker guards each one).
-export function buildEnv(cfg: ServerConfig, db: SqliteD1, runQueue: DbQueue, analytics: SqliteAnalytics, seatQueue: SeatQueue, forge: ForgeRuntime): WorkerEnv {
+export function buildEnv(cfg: ServerConfig, db: SqliteD1, runQueue: DbQueue, analytics: SqliteAnalytics, seatQueue: SeatQueue, forge: ForgeRuntime, artifacts: GitArtifacts): WorkerEnv {
   const smtp = smtpConfigFromEnv(cfg.secrets);
   const env: Partial<WorkerEnv> & Record<string, unknown> = {
     DB: db,
     RUN_QUEUE: runQueue,
     SEAT_QUEUE: seatQueue,
     COORDINATOR: forge.coordinatorNamespace(),
+    ARTIFACTS: artifacts,
+    ARTIFACTS_NAMESPACE: artifacts.namespace,
     FORGE_FEED: forge.feedNamespace(),
     CACHE: new FsBlobStore(cfg.blobDir),
     ANALYTICS: analytics,
@@ -188,7 +194,14 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
     log,
     (p) => tasks.waitUntil(p),
   );
-  const env = buildEnv(cfg, db, runQueue, analytics, seatQueue ?? { send: async () => undefined }, forge);
+  const stateDir = cfg.dbPath === ":memory:" ? mkdtempSync(join(tmpdir(), "flare-state-")) : dirname(cfg.dbPath);
+  const artifacts = new GitArtifacts({
+    root: cfg.gitDir ?? join(stateDir, "git"),
+    db,
+    remoteBase: cfg.publicUrl ?? `http://127.0.0.1:${cfg.port}`,
+    namespace: cfg.secrets.ARTIFACTS_NAMESPACE || "flare",
+  });
+  const env = buildEnv(cfg, db, runQueue, analytics, seatQueue ?? { send: async () => undefined }, forge, artifacts);
   envRef = env;
   void forge.boot().then(
     (armed) => armed && log("info", "forge alarms re-armed", { armed }),
@@ -217,6 +230,16 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
   const ctx = nodeContext(tasks);
 
   const server = createServer((req, res) => {
+    if (isGitRequest(req.url)) {
+      // Pushes surface as Artifacts push events on the run queue, where
+      // the Worker's queue() dispatches flare.yml (same as Cloudflare).
+      handleGitRequest(req, res, artifacts, (event) => runQueue.send(event)).catch((err: unknown) => {
+        log("error", "git request failed", { error: String(err) });
+        if (!res.headersSent) res.writeHead(500).end();
+        else res.end();
+      });
+      return;
+    }
     if (req.url === "/healthz") {
       res.writeHead(200, { "content-type": "text/plain" }).end("ok");
       return;

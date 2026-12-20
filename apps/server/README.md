@@ -17,7 +17,7 @@ moving Flare off Cloudflare.
 | AI (triage/heal) | off (Workers AI was removed; both skip) | off by default |
 | Forge coordinator (RepoCoordinator DO) | `ForgeRuntime`: `RepoCoordinatorCore` per repo, SQLite file each, persisted timer alarms, per-repo lock | done (F1) |
 | Forge live feed (ForgeFeed DO) | `NodeForgeFeed` over `ws`, ticketed upgrade | done (F1) |
-| Artifacts git namespace | — | F2 |
+| Artifacts git namespace | `GitArtifacts`: bare repos (git CLI) + hash-only repo tokens; smart HTTP at `/git/<ns>/<repo>.git`, auth always required; pushes → `cf.artifacts.repo.pushed` on the run queue | done (F2) |
 | Workflows (forge push, trains) | — | F3 |
 
 ```sh
@@ -26,7 +26,7 @@ SECRETS_KEY=... FLARE_DB_PATH=./flare.db node apps/server/dist/server.mjs
 ```
 
 Env: `PORT` (8787), `FLARE_DB_PATH` (`/var/lib/flare/flare.db`),
-`FLARE_BLOB_DIR` (`/var/lib/flare/blobs`), `FLARE_FORGE_DIR` (next to the DB), `SMTP_HOST` / `SMTP_PORT` (587) /
+`FLARE_BLOB_DIR` (`/var/lib/flare/blobs`), `FLARE_FORGE_DIR` (next to the DB), `FLARE_GIT_DIR` (next to the DB), `ARTIFACTS_NAMESPACE` (`flare`), `SMTP_HOST` / `SMTP_PORT` (587) /
 `SMTP_USER` / `SMTP_PASS` / `SMTP_SECURE=1` (465) for notification email,
 `PUBLIC_URL` (origin behind the proxy), `FLARE_CRON=0` to disable the
 tick, plus the usual Worker secrets. `SECRETS_KEY` is required here: there
