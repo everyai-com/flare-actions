@@ -200,6 +200,13 @@ describe("runJob", () => {
       );
       expect(noContainer.success).toBe(false);
       expect(noContainer.log).toContain("docker is not available");
+      // A runner-level default image puts container-less jobs in docker too.
+      const noDefault = await runJob(
+        { steps: [{ run: "echo hi" }] },
+        { cwd: dir, env: { ...process.env }, client: fakeClient(), jobId: "j4", servicesCtl: fakeCtl(false), defaultContainer: "node:22" },
+      );
+      expect(noDefault.success).toBe(false);
+      expect(noDefault.log).toContain("docker is not available");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

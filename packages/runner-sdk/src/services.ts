@@ -44,8 +44,11 @@ export function dockerArgsForStep(
   forwardKeys: string[],
   command: string,
   shell = "sh",
+  extraArgs: string[] = [],
 ): string[] {
-  const args = ["run", "--rm", "-v", `${cwd}:/work`, "-w", "/work"];
+  // extraArgs (runner-operator flags such as --user/--memory) go before
+  // the image so they can never be read as the step's command.
+  const args = ["run", "--rm", ...extraArgs, "-v", `${cwd}:/work`, "-w", "/work"];
   for (const k of forwardKeys) {
     const v = env[k];
     if (v !== undefined) args.push("-e", `${k}=${v}`);
