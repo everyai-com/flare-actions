@@ -716,7 +716,8 @@ describe("runSeatJob", () => {
     db3.failClaims = true;
     seed(db3, DEF());
     const c3 = new FakeContainer();
-    expect(await runSeatJob(deps(db3, c3), "j1")).toEqual({ status: "skipped", jobId: "j1", detail: "claim lost" });
+    // A failed claim on a still-queued job means the running cap was hit.
+    expect(await runSeatJob(deps(db3, c3), "j1")).toEqual({ status: "skipped", jobId: "j1", detail: "seats saturated" });
     expect(c3.destroys).toBe(0);
   });
 

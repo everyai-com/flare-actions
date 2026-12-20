@@ -63,6 +63,9 @@ import {
 } from "../../../packages/runner-sdk/src/testselect";
 import { buildFlareEnv, cacheObjectKey } from "../../../packages/runner-sdk/src/parity";
 
+// Max concurrently running jobs before seats defer claims (re-wake in 60s).
+export const SEAT_MAX_RUNNING = 20;
+
 // How long a failed lazy mirror sync routes a repo straight to GitHub.
 export const MIRROR_SKIP_MS = 24 * 60 * 60 * 1000;
 
@@ -235,6 +238,8 @@ export interface SeatDeps {
   // Flare Cloud hosted bit (env FLARE_CLOUD=1, threaded by seat-do);
   // absent = self-hosted, and run-terminal metering stays off.
   hosted?: boolean;
+  // Overrides SEAT_MAX_RUNNING (tests).
+  maxRunning?: number;
   // Raw SECRETS_KEY env passthrough; absent means D1-held data key.
   secretsKey?: string;
   // V2 start config (image/entrypoint/instance/snapshot), merged into
@@ -485,18 +490,23 @@ export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOut
   if (!seatEligible(job.definition)) {
     return { status: "skipped", jobId, detail: "ineligible for seats" };
   }
-  const maxRunning = deps.hosted === true ? await cloudRunningCap(deps.db) : null;
+  // Fleet ceiling: Durable Object-managed containers reject
+  // `max_instances`, so the seat cap lives in the atomic claim. The
+  // stricter of the hosted plan cap and the seat cap wins.
+  const planCap = deps.hosted === true ? await cloudRunningCap(deps.db) : null;
+  const seatCap = deps.maxRunning ?? SEAT_MAX_RUNNING;
+  const maxRunning = planCap === null ? seatCap : Math.min(planCap, seatCap);
   if (!(await claimJob(deps.db, jobId, maxRunning))) {
-    // Hosted plan saturated: leave the job queued and re-wake later
+    // Seat cap or hosted plan saturated: leave the job queued and re-wake later
     // (same 30-minute run-age horizon as capacity releases).
     const fresh = maxRunning !== null ? await getJob(deps.db, jobId) : null;
     if (fresh?.status === "queued") {
       const ageMs = Date.now() - Date.parse(run.created_at);
       if (deps.seatQueue && Number.isFinite(ageMs) && ageMs < 30 * 60000) {
         await deps.seatQueue.send({ jobId }, { delaySeconds: 60 });
-        return { status: "skipped", jobId, detail: "plan saturated (re-wake in 60s)" };
+        return { status: "skipped", jobId, detail: "seats saturated (re-wake in 60s)" };
       }
-      return { status: "skipped", jobId, detail: "plan saturated" };
+      return { status: "skipped", jobId, detail: "seats saturated" };
     }
     return { status: "skipped", jobId, detail: "claim lost" };
   }
