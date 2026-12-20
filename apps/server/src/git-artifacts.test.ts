@@ -152,6 +152,17 @@ describe("git smart HTTP", () => {
       payload: { ref: "refs/heads/main", before: "0".repeat(40) },
     });
     expect((await (await s.get("demo")).info()).lastPushAt).not.toBeNull();
+
+    // ...and started the forge push workflow, which the server's durable
+    // runner drives through the shared runForgePushWorkflow body.
+    let wf: { status: string; output: string | null } | null = null;
+    for (let i = 0; i < 40 && wf?.status !== "complete"; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      wf = await db.prepare("SELECT status, output FROM node_wf_instances WHERE workflow = 'flare-forge-push'").first();
+    }
+    expect(wf?.status).toBe("complete");
+    // No intent owns this repo, so the reconcile skips (it ran, end to end).
+    expect(JSON.parse(wf?.output ?? "{}")).toMatchObject({ status: "skipped" });
     await server.close();
   }, 60_000);
 });

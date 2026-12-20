@@ -68,6 +68,23 @@ export function artifactsRemoteFor(accountId: string, namespace: string, repo: s
   return `https://${accountId}.artifacts.cloudflare.net/git/${namespace}/${repo}.git`;
 }
 
+// Remote for the deployment's Artifacts namespace: a self-hosted git
+// endpoint when ARTIFACTS_REMOTE_BASE is set (the Node host's /git
+// route), else Cloudflare Artifacts for the account.
+export function artifactsRemoteForEnv(
+  env: { ARTIFACTS_ACCOUNT_ID?: string; ARTIFACTS_NAMESPACE?: string; ARTIFACTS_REMOTE_BASE?: string },
+  repo: string,
+): string | null {
+  const namespace = env.ARTIFACTS_NAMESPACE ?? "";
+  const base = env.ARTIFACTS_REMOTE_BASE?.trim().replace(/\/+$/, "");
+  if (base) {
+    if (!/^https?:\/\/[^\s/]+/.test(base)) return null;
+    if (!/^[\w.-]{1,100}$/.test(namespace) || !/^[\w.-]{1,100}$/.test(repo)) return null;
+    return `${base}/git/${namespace}/${repo}.git`;
+  }
+  return artifactsRemoteFor(env.ARTIFACTS_ACCOUNT_ID ?? "", namespace, repo);
+}
+
 // --- 7b: fast-forward push (droppable upgrade) ---
 
 // Minimal git surface for the promotion (isomorphic-git in prod, fakes

@@ -13,9 +13,10 @@ import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloud
 import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import type { WorkerEnv } from "./env";
+import type { WorkflowLauncher, WorkflowStepPort } from "./workflow-port";
 import { validateRepo } from "./intents";
 import { MemoryFS } from "./memory-fs";
-import { artifactsRemoteFor } from "./promote";
+import { artifactsRemoteForEnv } from "./promote";
 import { replayTick, startReplay, type ReplayDeps } from "./replay";
 import {
   activeTrains,
@@ -46,7 +47,7 @@ export function registerTrainDispatch(fn: TrainDispatcher): void {
   dispatcher = fn;
 }
 
-function workflowOf(env: WorkerEnv): Workflow<TrainWorkflowParams> | null {
+function workflowOf(env: WorkerEnv): WorkflowLauncher<TrainWorkflowParams> | null {
   return env.TRAIN_WORKFLOW ?? null;
 }
 
@@ -63,7 +64,7 @@ export function trainDepsFromEnv(env: WorkerEnv, opts: { launch?: boolean } = {}
     db: env.DB,
     artifacts: env.ARTIFACTS ?? null,
     namespace,
-    remoteFor: (repo) => artifactsRemoteFor(env.ARTIFACTS_ACCOUNT_ID ?? "", namespace, repo),
+    remoteFor: (repo) => artifactsRemoteForEnv(env, repo),
     git,
     http,
     fs: () => new MemoryFS(),
@@ -87,43 +88,53 @@ const STEP = { retries: { limit: 3, delay: "10 seconds", backoff: "exponential" 
 
 export class TrainWorkflow extends WorkflowEntrypoint<WorkerEnv, TrainWorkflowParams> {
   async run(event: WorkflowEvent<TrainWorkflowParams>, step: WorkflowStep): Promise<{ rounds: number }> {
-    const repo = event.payload.repo;
-    if (!validateRepo(repo)) return { rounds: 0 };
-    // Rounds must not spawn sibling instances: this one drives the repo.
-    const deps = trainDepsFromEnv(this.env, { launch: false });
-    const policy = await step.do("policy", () => loadPolicy(deps, repo));
-    const rounds = maxTrainRounds(policy);
-    let round = 0;
-    for (; round < rounds; round++) {
-      await step.do(`build-${round}`, STEP, async () => {
-        const out = await buildTrains(deps, repo);
-        return { status: out.status };
-      });
-      let decided: CheckResult | null = null;
-      for (let poll = 0; poll < MAX_CI_POLLS; poll++) {
-        const r = await step.do(`check-${round}-${poll}`, STEP, () => checkTrains(deps, repo));
-        if (r.status === "waiting" || r.status === "retry" || r.status === "building") {
-          await step.sleep(`ci-wait-${round}-${poll}`, pollBackoffSeconds(poll) * 1000);
-          continue;
-        }
-        decided = r;
-        break;
-      }
-      await step.do(`notes-${round}`, STEP, () => writeNotes(deps, repo));
-      await step.do(`revoke-${round}`, STEP, () => revokeLandedTokens(deps, repo));
-      await step.do(`races-${round}`, STEP, () => replayTick(deps, repo));
-      if (!decided || decided.status === "idle") break;
-      // Bisect children are already forming; requeued or rebuilt intents
-      // need a fresh cut on the new main.
-      const next = await step.do(`cut-${round + 1}`, STEP, async () => {
-        if ((await activeTrains(deps.db, repo)).length) return { status: "busy" };
-        const cut = await cutTrain(deps, repo);
-        return { status: cut.status };
-      });
-      if (next.status !== "busy" && next.status !== "cut") break;
-    }
-    return { rounds: round };
+    return runTrainWorkflow(this.env, event.payload, step);
   }
+}
+
+// The workflow body, runtime-neutral: Cloudflare Workflows and the Node
+// durable step runner (apps/server/src/workflows.ts) both drive it.
+export async function runTrainWorkflow(
+  env: WorkerEnv,
+  payload: Readonly<TrainWorkflowParams>,
+  step: WorkflowStepPort,
+): Promise<{ rounds: number }> {
+  const repo = payload.repo;
+  if (!validateRepo(repo)) return { rounds: 0 };
+  // Rounds must not spawn sibling instances: this one drives the repo.
+  const deps = trainDepsFromEnv(env, { launch: false });
+  const policy = await step.do("policy", () => loadPolicy(deps, repo));
+  const rounds = maxTrainRounds(policy);
+  let round = 0;
+  for (; round < rounds; round++) {
+    await step.do(`build-${round}`, STEP, async () => {
+      const out = await buildTrains(deps, repo);
+      return { status: out.status };
+    });
+    let decided: CheckResult | null = null;
+    for (let poll = 0; poll < MAX_CI_POLLS; poll++) {
+      const r = await step.do(`check-${round}-${poll}`, STEP, () => checkTrains(deps, repo));
+      if (r.status === "waiting" || r.status === "retry" || r.status === "building") {
+        await step.sleep(`ci-wait-${round}-${poll}`, pollBackoffSeconds(poll) * 1000);
+        continue;
+      }
+      decided = r;
+      break;
+    }
+    await step.do(`notes-${round}`, STEP, () => writeNotes(deps, repo));
+    await step.do(`revoke-${round}`, STEP, () => revokeLandedTokens(deps, repo));
+    await step.do(`races-${round}`, STEP, () => replayTick(deps, repo));
+    if (!decided || decided.status === "idle") break;
+    // Bisect children are already forming; requeued or rebuilt intents
+    // need a fresh cut on the new main.
+    const next = await step.do(`cut-${round + 1}`, STEP, async () => {
+      if ((await activeTrains(deps.db, repo)).length) return { status: "busy" };
+      const cut = await cutTrain(deps, repo);
+      return { status: cut.status };
+    });
+    if (next.status !== "busy" && next.status !== "cut") break;
+  }
+  return { rounds: round };
 }
 
 // Cron fallback (every minute). With a Workflow binding: cut trains for

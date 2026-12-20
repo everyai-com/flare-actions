@@ -37,6 +37,9 @@ import { SeatPool, seatPoolConfigFromEnv } from "./seats.ts";
 import { ForgeRuntime, UPGRADE_TICKET_HEADER } from "./forge.ts";
 import { GitArtifacts } from "./git-artifacts.ts";
 import { handleGitRequest, isGitRequest } from "./git-http.ts";
+import { DurableWorkflows } from "./workflows.ts";
+import { runTrainWorkflow } from "../../worker/src/train-workflow.ts";
+import { runForgePushWorkflow } from "../../worker/src/forge-push-workflow.ts";
 import { WebSocketServer } from "ws";
 import { randomUUID } from "node:crypto";
 
@@ -92,7 +95,7 @@ function nodeContext(tasks: BackgroundTasks): ExecutionContext {
 // Build the Worker env from Node adapters. The object literal is checked
 // against the subset of WorkerEnv the Node host provides; the rest of the
 // bindings are optional at runtime (the worker guards each one).
-export function buildEnv(cfg: ServerConfig, db: SqliteD1, runQueue: DbQueue, analytics: SqliteAnalytics, seatQueue: SeatQueue, forge: ForgeRuntime, artifacts: GitArtifacts): WorkerEnv {
+export function buildEnv(cfg: ServerConfig, db: SqliteD1, runQueue: DbQueue, analytics: SqliteAnalytics, seatQueue: SeatQueue, forge: ForgeRuntime, artifacts: GitArtifacts, workflows: DurableWorkflows): WorkerEnv {
   const smtp = smtpConfigFromEnv(cfg.secrets);
   const env: Partial<WorkerEnv> & Record<string, unknown> = {
     DB: db,
@@ -101,6 +104,9 @@ export function buildEnv(cfg: ServerConfig, db: SqliteD1, runQueue: DbQueue, ana
     COORDINATOR: forge.coordinatorNamespace(),
     ARTIFACTS: artifacts,
     ARTIFACTS_NAMESPACE: artifacts.namespace,
+    ARTIFACTS_REMOTE_BASE: artifacts.remoteBase,
+    TRAIN_WORKFLOW: workflows.launcher<{ repo: string }>("flare-forge-train"),
+    FORGE_PUSH: workflows.launcher<unknown>("flare-forge-push"),
     FORGE_FEED: forge.feedNamespace(),
     CACHE: new FsBlobStore(cfg.blobDir),
     ANALYTICS: analytics,
@@ -201,7 +207,23 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
     remoteBase: cfg.publicUrl ?? `http://127.0.0.1:${cfg.port}`,
     namespace: cfg.secrets.ARTIFACTS_NAMESPACE || "flare",
   });
-  const env = buildEnv(cfg, db, runQueue, analytics, seatQueue ?? { send: async () => undefined }, forge, artifacts);
+  const workflowQueue = new DbQueue(db, "flare-workflows");
+  const workflows = new DurableWorkflows(db, workflowQueue, log);
+  const env = buildEnv(cfg, db, runQueue, analytics, seatQueue ?? { send: async () => undefined }, forge, artifacts, workflows);
+  workflows.register("flare-forge-train", (payload, _id, step) => {
+    const repo = typeof payload === "object" && payload !== null && "repo" in payload ? String((payload as { repo: unknown }).repo) : "";
+    return runTrainWorkflow(env, { repo }, step);
+  });
+  workflows.register("flare-forge-push", (payload, id, step) => runForgePushWorkflow(env, payload, id, step));
+  let wfTicking = false;
+  const wfTimer = setInterval(() => {
+    if (wfTicking) return;
+    wfTicking = true;
+    workflows
+      .tick()
+      .catch((err: unknown) => log("error", "workflow drain failed", { error: String(err) }))
+      .finally(() => (wfTicking = false));
+  }, 2_000);
   envRef = env;
   void forge.boot().then(
     (armed) => armed && log("info", "forge alarms re-armed", { armed }),
@@ -233,7 +255,12 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
     if (isGitRequest(req.url)) {
       // Pushes surface as Artifacts push events on the run queue, where
       // the Worker's queue() dispatches flare.yml (same as Cloudflare).
-      handleGitRequest(req, res, artifacts, (event) => runQueue.send(event)).catch((err: unknown) => {
+      handleGitRequest(req, res, artifacts, async (event) => {
+        // Same two targets as the Cloudflare event subscription: the run
+        // queue (flare.yml dispatch) and the forge push workflow.
+        await runQueue.send(event);
+        await env.FORGE_PUSH?.create({ params: event });
+      }).catch((err: unknown) => {
         log("error", "git request failed", { error: String(err) });
         if (!res.headersSent) res.writeHead(500).end();
         else res.end();
@@ -326,6 +353,7 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
       if (timer) clearInterval(timer);
       clearInterval(consumer);
       clearInterval(pruner);
+      clearInterval(wfTimer);
       if (seatTimer) clearInterval(seatTimer);
       await pool?.drain();
       await new Promise<void>((r) => server.close(() => r()));
