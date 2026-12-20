@@ -1,0 +1,26 @@
+# Flare Actions BYO runner on a Linux VM, one instance per seat:
+#   sudo cp deploy/vm/flare-runner@.service /etc/systemd/system/
+#   sudo systemctl enable --now flare-runner@1
+# Reads FLARE_ACTIONS_URL + RUNNER_TOKEN from ~/flare-actions/.env
+# (0600, never committed). Every job runs in its own `docker run --rm`
+# container (FLARE_DEFAULT_CONTAINER) unless flare.yml names its own.
+[Unit]
+Description=Flare Actions runner %i
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+User=dev
+Group=dev
+WorkingDirectory=/home/dev/flare-actions
+Environment=FLARE_LABELS=bigmem,docker
+Environment=FLARE_DEFAULT_CONTAINER=node:24-bookworm
+Environment="FLARE_CONTAINER_ARGS=--user 1000:1000 -e HOME=/tmp --memory 6g --cpus 2 --pids-limit 4096"
+ExecStart=/usr/bin/npm run runner
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

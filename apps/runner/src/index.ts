@@ -179,6 +179,8 @@ async function pollOnce(): Promise<boolean> {
       }
     }
     const outcome = await runJob(spec, {
+      defaultContainer: process.env["FLARE_DEFAULT_CONTAINER"],
+      containerArgs: (process.env["FLARE_CONTAINER_ARGS"] ?? "").split(/\s+/).filter(Boolean),
       cwd: srcdir,
       env: {
         ...process.env,

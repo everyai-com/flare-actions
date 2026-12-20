@@ -47,6 +47,11 @@ export interface RunJobOptions {
   needs?: NeedsContext;
   needsTruncated?: boolean;
   needsWarnings?: string[];
+  // Runner-level isolation: jobs without their own `container:` run
+  // every step in this image (FLARE_DEFAULT_CONTAINER on the runner).
+  defaultContainer?: string;
+  // Extra `docker run` flags for container steps (FLARE_CONTAINER_ARGS).
+  containerArgs?: string[];
 }
 
 export interface RunJobResult {
@@ -244,8 +249,9 @@ export async function runJob(spec: JobSpec, opts: RunJobOptions): Promise<RunJob
     logParts.push("[setup] warning: repo secrets unavailable (decrypt failed), placeholders render empty");
   }
 
+  const container = spec.container ?? (opts.defaultContainer?.trim() || undefined);
   const serviceNames = Object.keys(spec.services ?? {});
-  if (serviceNames.length > 0 || spec.container) {
+  if (serviceNames.length > 0 || container) {
     if (!(await ctl.available())) {
       return fail("[setup] docker is not available on this runner (needed for container/services)");
     }
@@ -307,7 +313,7 @@ export async function runJob(spec: JobSpec, opts: RunJobOptions): Promise<RunJob
       // GitHub parity: CI=true for every step (enables tool retries and
       // non-interactive modes); runner env or job env may override it.
       const stepEnv = { CI: "true", ...opts.env, ...builtNeeds.env, ...jobEnv, ...matrix };
-      const forwardKeys = spec.container
+      const forwardKeys = container
         ? [...new Set([...Object.keys(jobEnv), ...Object.keys(matrix), ...Object.keys(opts.env).filter((k) => k.startsWith("FLARE_")), ...Object.keys(builtNeeds.env)])]
         : undefined;
       // Preserve per-step flags (continue-on-error, if) — dropping them
@@ -317,8 +323,9 @@ export async function runJob(spec: JobSpec, opts: RunJobOptions): Promise<RunJob
       const outcome = await executeSteps(steps, {
         cwd: opts.cwd,
         env: stepEnv,
-        container: spec.container,
+        container,
         containerEnv: forwardKeys,
+        containerArgs: opts.containerArgs,
         needs: opts.needs ?? {},
       });
       logParts.push(outcome.log);

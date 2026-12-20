@@ -43,6 +43,8 @@ export interface ExecuteOptions {
   // Run every step inside this image; only containerEnv keys cross over.
   container?: string;
   containerEnv?: string[];
+  // Extra `docker run` flags for container steps (operator-set limits).
+  containerArgs?: string[];
   // Settled needs for `if:` refs (results + outputs).
   needs?: NeedsContext;
 }
@@ -63,6 +65,7 @@ interface RunOneOptions {
   outputLimit: number;
   container?: string;
   containerEnv?: string[];
+  containerArgs?: string[];
   shell: string;
 }
 
@@ -85,7 +88,7 @@ function runOne(o: RunOneOptions): Promise<StepResult> {
     if (o.container) {
       execFile(
         "docker",
-        dockerArgsForStep(o.container, o.cwd, o.env, o.containerEnv ?? [], o.command, o.shell),
+        dockerArgsForStep(o.container, o.cwd, o.env, o.containerEnv ?? [], o.command, o.shell, o.containerArgs ?? []),
         { timeout: o.timeoutMs, maxBuffer: 4 * 1024 * 1024 },
         finish,
       );
@@ -128,6 +131,7 @@ export async function executeSteps(steps: ExecStep[], opts: ExecuteOptions): Pro
       outputLimit,
       container: opts.container,
       containerEnv: opts.container ? [...(opts.containerEnv ?? []), "FLARE_OUTPUT", "GITHUB_OUTPUT"] : opts.containerEnv,
+      containerArgs: opts.containerArgs,
       shell: step.shell ?? "sh",
     });
     results.push(r);
