@@ -118,7 +118,7 @@ import {
   validateSecretName,
   validateSecretValue,
 } from "./secrets";
-import { SETTING_KEYS, isBadgeHiddenRepo, parseAiGatewayId, parseBadgeHiddenRepos, parseBudgetMinutes, parseBudgetMode, parseBudgetKillMultiplier, parseFairSharePerRepo, parseFairSharePerAgent, parseAgentTag, parseGithubRunnerLabels, parseGithubRunnerMode, parseHealOnFailure, parseMcpWriteConfirm, parseOpenRegistration, parseRunnerGroupCache, parseStoredBudgets, parseSupersedeBranchRuns, parseTriageWebSearch, runnerGroupCacheGet, runnerGroupCacheSet, validateBillingApiToken, validateCloudEntitlements, validateCloudMetering, validateCloudflareAccountId, validateGithubRunnerGroupName, validateNotifyFromEmail, validateNotifyMode, validateNotifyWebhookUrl, validateRunnerVersion, validateTriageModel, validateTurnstileSecretKey, validateTurnstileSiteKey, validateWebhookSecret } from "./settings";
+import { SETTING_KEYS, isBadgeHiddenRepo, parseAiGatewayId, parseBadgeHiddenRepos, parseBudgetMinutes, parseBudgetMode, parseBudgetKillMultiplier, parseFairSharePerRepo, parseFairSharePerAgent, parseAgentTag, parseGithubRunnerLabels, parseGithubRunnerMode, parseHealOnFailure, parseMcpWriteConfirm, parseOpenRegistration, parseSeatWakesOff, parseRunnerGroupCache, parseStoredBudgets, parseSupersedeBranchRuns, parseTriageWebSearch, runnerGroupCacheGet, runnerGroupCacheSet, validateBillingApiToken, validateCloudEntitlements, validateCloudMetering, validateCloudflareAccountId, validateGithubRunnerGroupName, validateNotifyFromEmail, validateNotifyMode, validateNotifyWebhookUrl, validateRunnerVersion, validateTriageModel, validateTurnstileSecretKey, validateTurnstileSiteKey, validateWebhookSecret } from "./settings";
 import {
   addAllowedUser,
   beginOAuth,
@@ -1050,6 +1050,9 @@ async function wakeSeat(env: WorkerEnv, jobId: string): Promise<void> {
     if (env.ENVIRONMENT !== "production" && env.ENVIRONMENT !== "preview") return;
     const job = await getJob(env.DB, jobId);
     if (!job || job.status !== "queued" || !seatEligible(job.definition)) return;
+    // Admin switch: route every job to external pull runners.
+    const wakesOff = parseSeatWakesOff(await getSetting(env.DB, SETTING_KEYS.seatWakesOff));
+    if ("on" in wakesOff && wakesOff.on) return;
     await env.SEAT_QUEUE.send({ jobId });
     log("info", "seat wake enqueued", { jobId });
     await audit(env.DB, "seat-wake", "wake.enqueued", jobId);
@@ -2029,6 +2032,7 @@ async function handleSettingsUpdate(request: Request, env: WorkerEnv): Promise<R
       triageWebSearch?: unknown;
       healOnFailure?: unknown;
       openRegistration?: unknown;
+      seatWakesOff?: unknown;
       budgetMinutes?: unknown;
       budgetMode?: unknown;
       budgetKillMultiplier?: unknown;
@@ -2062,6 +2066,7 @@ async function handleSettingsUpdate(request: Request, env: WorkerEnv): Promise<R
     const hasWebSearch = body.triageWebSearch !== undefined;
     const hasHeal = body.healOnFailure !== undefined;
     const hasOpenReg = body.openRegistration !== undefined;
+    const hasSeatWakesOff = body.seatWakesOff !== undefined;
     const hasBudget = body.budgetMinutes !== undefined;
     const hasBudgetMode = body.budgetMode !== undefined;
     const hasKillMultiplier = body.budgetKillMultiplier !== undefined;
@@ -2078,7 +2083,7 @@ async function handleSettingsUpdate(request: Request, env: WorkerEnv): Promise<R
     if (
       !hasWebhook && !hasNotifyFrom && !hasNotifyMode && !hasNotifyWebhook && !hasBadgeHidden &&
       !hasTurnstileSite && !hasTurnstileSecret && !hasFairShare && !hasAgentShare && !hasGateway && !hasWriteConfirm && !hasWebSearch &&
-      !hasHeal && !hasOpenReg && !hasBudget && !hasBudgetMode && !hasKillMultiplier && !hasSupersede && !hasGhMode && !hasGhLabels && !hasGhGroup && !hasBillingToken && !hasAccountId && !hasTriageModel && !hasRunnerVersion && !hasCloudEnt && !hasCloudMetering
+      !hasHeal && !hasOpenReg && !hasSeatWakesOff && !hasBudget && !hasBudgetMode && !hasKillMultiplier && !hasSupersede && !hasGhMode && !hasGhLabels && !hasGhGroup && !hasBillingToken && !hasAccountId && !hasTriageModel && !hasRunnerVersion && !hasCloudEnt && !hasCloudMetering
     ) {
       return json({ error: "no settings provided" }, 400);
     }
@@ -2217,6 +2222,13 @@ async function handleSettingsUpdate(request: Request, env: WorkerEnv): Promise<R
       await setSetting(env.DB, SETTING_KEYS.openRegistration, parsed.on ? "1" : "0");
       await audit(env.DB, ident.actor, "settings.open_registration", parsed.on ? "on" : "off");
       log("info", "open registration toggled", { on: parsed.on });
+    }
+    if (hasSeatWakesOff) {
+      const parsed = parseSeatWakesOff(body.seatWakesOff);
+      if ("error" in parsed) return json({ error: parsed.error }, 400);
+      await setSetting(env.DB, SETTING_KEYS.seatWakesOff, parsed.on ? "1" : "0");
+      await audit(env.DB, ident.actor, "settings.seat_wakes_off", parsed.on ? "on" : "off");
+      log("info", "seat wakes toggled", { off: parsed.on });
     }
     if (hasBudget) {
       const parsed = parseBudgetMinutes(body.budgetMinutes);
@@ -4500,6 +4512,7 @@ export default {
         const webSearchParsed = parseTriageWebSearch(await getSetting(env.DB, SETTING_KEYS.triageWebSearch));
         const healParsed = parseHealOnFailure(await getSetting(env.DB, SETTING_KEYS.healOnFailure));
         const openRegParsed = parseOpenRegistration(await getSetting(env.DB, SETTING_KEYS.openRegistration));
+        const seatWakesOffParsed = parseSeatWakesOff(await getSetting(env.DB, SETTING_KEYS.seatWakesOff));
         return json({
           adminGithubUser: await getSetting(env.DB, SETTING_KEYS.adminGithubUser),
           adminEmail: await getSetting(env.DB, SETTING_KEYS.adminEmail),
@@ -4529,6 +4542,7 @@ export default {
           triageWebSearch: env.TRIAGE_WEB_SEARCH === "1" ? true : "on" in webSearchParsed ? webSearchParsed.on : false,
           healOnFailure: "on" in healParsed ? healParsed.on : false,
           openRegistration: "on" in openRegParsed ? openRegParsed.on : false,
+          seatWakesOff: "on" in seatWakesOffParsed ? seatWakesOffParsed.on : false,
           billingTokenSet: !!env.BILLING_API_TOKEN || !!(await getSetting(env.DB, SETTING_KEYS.billingApiToken)),
           cloudflareAccountId: env.CLOUDFLARE_ACCOUNT_ID ?? (await getSetting(env.DB, SETTING_KEYS.cloudflareAccountId)) ?? "",
           triageModel: env.TRIAGE_MODEL ?? (await getSetting(env.DB, SETTING_KEYS.triageModel)) ?? TRIAGE_MODEL,

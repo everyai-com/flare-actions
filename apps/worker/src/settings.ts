@@ -28,6 +28,7 @@ export const SETTING_KEYS = {
   githubRunnerGroupIds: "github_runner_group_ids",
   healOnFailure: "heal_on_failure",
   openRegistration: "open_registration",
+  seatWakesOff: "seat_wakes_off",
   budgetMinutes: "budget_minutes",
   budgetMode: "budget_mode",
   budgetKillMultiplier: "budget_kill_multiplier",
@@ -193,6 +194,16 @@ export function parseOpenRegistration(value: unknown): { on: boolean } | { error
   if (value === "1" || value === "true") return { on: true };
   if (value === "0" || value === "false" || value === "" || value === null || value === undefined) return { on: false };
   return { error: "openRegistration must be a boolean" };
+}
+
+// Seat wakes off (default off = seats wake as before). When on, no job
+// wakes a managed seat, so external pull runners (e.g. a VM pool whose
+// labels cover unlabeled jobs) take every job instead of racing seats.
+export function parseSeatWakesOff(value: unknown): { on: boolean } | { error: string } {
+  if (typeof value === "boolean") return { on: value };
+  if (value === "1" || value === "true") return { on: true };
+  if (value === "0" || value === "false" || value === "" || value === null || value === undefined) return { on: false };
+  return { error: "seatWakesOff must be a boolean" };
 }
 
 // Spend guardrails: monthly compute-minute caps per repo, entered as
