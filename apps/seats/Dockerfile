@@ -21,5 +21,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && apt-get purge -y gcc libc6-dev && apt-get autoremove -y --purge \
   && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 
+# Playwright's Chromium system deps + browser, baked in so e2e jobs skip
+# the ~2-3 min `npx playwright install --with-deps chromium` (apt-get of
+# ~100 packages + a 170MB download) on every job. Browsers live at a
+# fixed path; a job pinning a different Playwright version still works
+# (its install just downloads its own build next to this one).
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+ARG PLAYWRIGHT_VERSION=1.62.1
+RUN npx -y playwright@${PLAYWRIGHT_VERSION} install --with-deps chromium \
+  && chmod -R a+rX /ms-playwright \
+  && rm -rf /var/lib/apt/lists/* /var/cache/apt/* /root/.npm
+
 WORKDIR /work
 CMD ["sleep", "infinity"]

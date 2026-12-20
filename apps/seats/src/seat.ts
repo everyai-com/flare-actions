@@ -22,6 +22,8 @@ import {
   touchSeatSnapshot,
   updateRunningJob,
   type Db,
+  getSetting,
+  setSetting,
 } from "../../worker/src/db";
 import {
   maybeRetryJob,
@@ -60,6 +62,9 @@ import {
   selectTests,
 } from "../../../packages/runner-sdk/src/testselect";
 import { buildFlareEnv, cacheObjectKey } from "../../../packages/runner-sdk/src/parity";
+
+// How long a failed lazy mirror sync routes a repo straight to GitHub.
+export const MIRROR_SKIP_MS = 24 * 60 * 60 * 1000;
 
 // Managed-seat job execution: the seat Durable Object drives a Linux
 // container purely through exec calls while writing D1/R2 directly.
@@ -1023,7 +1028,15 @@ export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOut
           const raw = decode(res.timedOut ? res.stderr : new Uint8Array([...res.stdout, ...res.stderr])).slice(0, 200);
           return scrubTokens(raw) || "unknown";
         };
-        if (mirror && mirrorToken) {
+        // A failed lazy sync (e.g. the Artifacts remote hanging up on a
+        // shallow push of a large repo) costs a full GitHub fetch plus a
+        // doomed push on every job. Remember it per repo and go straight
+        // to GitHub for MIRROR_SKIP_MS instead of paying that each time.
+        const skipKey = `mirror_skip:${run.repo}`;
+        const skipUntil = Date.parse((await getSetting(deps.db, skipKey).catch(() => null)) ?? "");
+        const mirrorSkipped = Number.isFinite(skipUntil) && skipUntil > Date.now();
+        if (mirrorSkipped) await note("[seat] mirror skipped (recent sync failure), using github");
+        if (mirror && mirrorToken && !mirrorSkipped) {
           const mirrorRemoteUrl = `https://x-access-token:${encodeURIComponent(mirrorToken)}@${mirror.slice("https://".length)}`;
           const mirrorErr = await checkoutVia(mirrorRemoteUrl);
           if (mirrorErr === null) {
@@ -1035,7 +1048,10 @@ export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOut
               await note("[seat] checkout ok (mirror, synced)");
             } else {
               if (syncErr === null) await note("[seat] mirror sync pushed but checkout still missed, trying github");
-              else if (mirrorRepoName) await note(`[seat] mirror sync failed (${syncErr}), trying github`);
+              else if (mirrorRepoName) {
+                await note(`[seat] mirror sync failed (${syncErr}), trying github`);
+                await setSetting(deps.db, skipKey, new Date(Date.now() + MIRROR_SKIP_MS).toISOString()).catch(() => undefined);
+              }
               else await note("[seat] mirror unavailable, trying github");
               const remote = appToken
                 ? `https://x-access-token:${appToken}@github.com/${run.repo}.git`

@@ -101,6 +101,7 @@ import {
   trailingWeekStarts,
   updateRunningJob,
   usageStats,
+  findStrandedQueuedJobs,
 } from "./db";
 import { commitFilesToNewBranch, deleteRunner, fetchChangedFiles, fetchJobLogDigest, generateJitConfig, getDefaultBranch, getInstallationToken, getPullRequestHead, getRepoTreePaths, listMergedPulls, MAX_CHANGED_FILES, mergePullRequest, mintAppJwt, openDraftPullRequest, resolveRefToSha, resolveRunnerGroupId, updatePullRequestBranch, verifyGitHubSignature } from "./github";
 import { processHealClaims, requestHeal } from "./heal";
@@ -1038,6 +1039,10 @@ async function createRunAndFanOut(
 // A queue — not HTTPS (worker-to-workers.dev subrequests are edge
 // rejected, error 1042) and not a service binding (deploy-time target
 // validation would couple one-click deploys to the seats worker).
+const STRANDED_AFTER_MS = 5 * 60_000;
+const STRANDED_MAX_AGE_MS = 24 * 3_600_000;
+const STRANDED_PER_TICK = 10;
+
 async function wakeSeat(env: WorkerEnv, jobId: string): Promise<void> {
   try {
     // Previews wake the staging seats (their SEAT_QUEUE producer points
@@ -4846,6 +4851,20 @@ export default {
           await touchScheduleRun(env.DB, s.id).catch(() => undefined);
           log("warn", "scheduled dispatch failed", { scheduleId: s.id, error: String(err) });
         }
+      }
+      // Stranded-job re-wake: a seat wake lost anywhere (queue drop,
+      // seats outage, deploy gap) must never leave a job queued forever
+      // — that stranded ~5k jobs in Dec 2026. Bounded per tick.
+      try {
+        const stranded = await findStrandedQueuedJobs(env.DB, Date.now(), {
+          olderThanMs: STRANDED_AFTER_MS,
+          maxAgeMs: STRANDED_MAX_AGE_MS,
+          limit: STRANDED_PER_TICK,
+        });
+        for (const jobId of stranded) await wakeSeat(env, jobId);
+        if (stranded.length > 0) log("info", "stranded jobs re-woken", { count: stranded.length });
+      } catch (err) {
+        log("warn", "stranded re-wake failed", { error: String(err) });
       }
       // Hourly fleet check: usage anomalies + flaky auto-quarantine. One
       // gate row keeps it to at most once an hour regardless of ticks.

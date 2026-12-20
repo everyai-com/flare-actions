@@ -92,6 +92,10 @@ class MemDb implements Db {
   }
 
   private routeRun(norm: string, values: unknown[]): unknown {
+    if (norm.startsWith("INSERT INTO app_settings")) {
+      this.settings.set(values[0] as string, { value: values[1] as string });
+      return { meta: { changes: 1 } };
+    }
     if (norm.startsWith("UPDATE jobs SET log = COALESCE")) {
       const job = this.jobs.get(values[2] as string);
       if (job) job.log = `${(job.log as string) ?? ""}${values[0] as string}`;
@@ -1346,6 +1350,20 @@ describe("runSeatJob", () => {
     expect(log).toContain("[seat] mirror sync failed");
     expect(log).toContain("[seat] checkout ok");
     expect(log).not.toContain("(mirror, synced)");
+    // The failure is remembered: the next job for the repo skips the mirror.
+    expect(Date.parse(db.settings.get("mirror_skip:o/r")?.value ?? "")).toBeGreaterThan(Date.now());
+  });
+
+  it("skips the mirror while a recent sync failure is remembered", async () => {
+    const db = new MemDb();
+    seed(db, DEF());
+    db.settings.set("mirror_skip:o/r", { value: new Date(Date.now() + 60_000).toISOString() });
+    const container = new FakeContainer();
+    const out = await runSeatJob(deps(db, container, { mirrorRemote: MIRROR_TEMPLATE, mirrorToken: "tok" }), "j1");
+    expect(out.status).toBe("completed");
+    const log = db.jobs.get("j1")?.log as string;
+    expect(log).toContain("[seat] mirror skipped (recent sync failure), using github");
+    expect(log).not.toContain("(mirror)");
   });
 
   it("skips sync outside the binding namespace", async () => {
