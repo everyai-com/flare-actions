@@ -17,6 +17,7 @@ import { collectWorkspaceFiles } from "../../../packages/runner-sdk/src/testsele
 import { runGithubLoop } from "./github.ts";
 import { pairRunner } from "./pair.ts";
 import { maybeUpdateRunner } from "./update.ts";
+import { cleanWorkRoot, containerArgsFromEnv, diskVerdict, ensureCacheDirs, installDrain, type Drain } from "./vm.ts";
 
 loadEnv();
 const baseUrl = process.env["FLARE_ACTIONS_URL"];
@@ -86,8 +87,39 @@ const RUNNER_VERSION = readRunnerVersion();
 const AUTO_UPDATE = process.argv.includes("--auto-update");
 const updateState = { lastCheck: 0, lastWarn: 0 };
 
+// VM hosting (all opt-in, see deploy/vm/README.md): per-seat job root,
+// shared dependency caches, low-disk guard, drain on stop, and a
+// periodic health line for journald.
+const WORK_ROOT = process.env["FLARE_WORK_DIR"]?.trim() || tmpdir();
+if (process.env["FLARE_WORK_DIR"]?.trim()) {
+  const removed = cleanWorkRoot(WORK_ROOT);
+  if (removed > 0) console.log(JSON.stringify({ msg: "cleaned stale workspaces", root: WORK_ROOT, removed }));
+}
+ensureCacheDirs(process.env);
+const CONTAINER_ARGS = containerArgsFromEnv(process.env);
+const drain: Drain = { draining: false };
+const health = { busy: false, jobs: 0, failures: 0, lastJobAt: 0, diskLow: false, lastDiskWarn: 0 };
+const HEALTH_MS = Math.max(10, Number(process.env["FLARE_HEALTH_INTERVAL_S"] ?? "300") || 300) * 1000;
+
 async function pollOnce(): Promise<boolean> {
-  const { job, secrets, secretsError, selection, needs, needsTruncated, needsWarnings } = await client.nextClaim(LABELS);
+  const disk = diskVerdict(process.env, WORK_ROOT);
+  health.diskLow = !disk.ok;
+  if (!disk.ok) {
+    if (Date.now() - health.lastDiskWarn > 5 * 60000) {
+      health.lastDiskWarn = Date.now();
+      console.error(JSON.stringify({ msg: "low disk, refusing jobs", low: disk.low, minFreeGb: process.env["FLARE_MIN_FREE_GB"] }));
+    }
+    return false;
+  }
+  // Busy spans the claim request too: a stop signal mid-claim must not
+  // strand a job the server already handed us.
+  health.busy = true;
+  const claim = await client.nextClaim(LABELS).catch((err: unknown) => {
+    health.busy = false;
+    throw err;
+  });
+  if (!claim.job) health.busy = false;
+  const { job, secrets, secretsError, selection, needs, needsTruncated, needsWarnings } = claim;
   if (!job) return false;
   console.log(JSON.stringify({ msg: "picked up job", jobId: job.id, name: job.name, repo: job.repo, sha: job.sha }));
   // Fail closed on corrupt or newer-format definitions: substituting an
@@ -103,6 +135,7 @@ async function pollOnce(): Promise<boolean> {
       )
       .catch(() => undefined);
     console.error(JSON.stringify({ msg: "unparseable job definition", jobId: job.id }));
+    health.busy = false;
     return true;
   }
   // Liveness proof: quiet jobs get requeued past the stale horizon, so
@@ -111,7 +144,7 @@ async function pollOnce(): Promise<boolean> {
     client.heartbeat(job.run_id, job.id).catch(() => undefined);
   }, 60000);
   const started = Date.now();
-  const workdir = mkdtempSync(join(tmpdir(), "flare-job-"));
+  const workdir = mkdtempSync(join(WORK_ROOT, "flare-job-"));
   try {
     const srcdir = join(workdir, "src");
     if (job.source) {
@@ -180,7 +213,7 @@ async function pollOnce(): Promise<boolean> {
     }
     const outcome = await runJob(spec, {
       defaultContainer: process.env["FLARE_DEFAULT_CONTAINER"],
-      containerArgs: (process.env["FLARE_CONTAINER_ARGS"] ?? "").split(/\s+/).filter(Boolean),
+      containerArgs: CONTAINER_ARGS,
       cwd: srcdir,
       env: {
         ...process.env,
@@ -212,6 +245,8 @@ async function pollOnce(): Promise<boolean> {
       outcome.resultJson,
       selectionReport ? { selection: selectionReport } : undefined,
     );
+    health.jobs++;
+    if (!outcome.success) health.failures++;
     console.log(JSON.stringify({ msg: "job done", jobId: job.id, ms: Date.now() - started, success: outcome.success }));
   } catch (err) {
     await client.reportStatus(job.run_id, job.id, "failure", String(err)).catch(() => undefined);
@@ -219,12 +254,23 @@ async function pollOnce(): Promise<boolean> {
   } finally {
     clearInterval(heartbeat);
     rmSync(workdir, { recursive: true, force: true });
+    health.busy = false;
+    health.lastJobAt = Date.now();
   }
   return true;
 }
 
 async function main(): Promise<void> {
+  installDrain(drain, () => health.busy, (code) => process.exit(code));
+  const healthTimer = setInterval(() => {
+    console.log(JSON.stringify({ msg: "runner health", version: RUNNER_VERSION, labels: LABELS, busy: health.busy, draining: drain.draining, jobs: health.jobs, failures: health.failures, lastJobAt: health.lastJobAt ? new Date(health.lastJobAt).toISOString() : null, diskLow: health.diskLow, rssMb: Math.round(process.memoryUsage().rss / 1048576) }));
+  }, HEALTH_MS);
+  healthTimer.unref();
   for (;;) {
+    if (drain.draining) {
+      console.log(JSON.stringify({ msg: "runner drained", jobs: health.jobs }));
+      process.exit(0);
+    }
     try {
       const worked = await pollOnce();
       if (!worked) {

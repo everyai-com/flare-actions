@@ -1,9 +1,9 @@
-# Flare Actions BYO runner on a Linux VM, one instance per seat:
+# Flare Actions BYO runner on a Linux VM, one instance per seat. Install
+# with deploy/vm/install.sh (sizes seats to CPU/RAM), or by hand:
 #   sudo cp deploy/vm/flare-runner@.service /etc/systemd/system/
 #   sudo systemctl enable --now flare-runner@1
-# Reads FLARE_ACTIONS_URL + RUNNER_TOKEN from ~/flare-actions/.env
-# (0600, never committed). Every job runs in its own `docker run --rm`
-# container (FLARE_DEFAULT_CONTAINER) unless flare.yml names its own.
+# FLARE_ACTIONS_URL + RUNNER_TOKEN come from ~/flare-actions/.env (0600,
+# never committed); tuning comes from /etc/flare-runner/runner.env.
 [Unit]
 Description=Flare Actions runner %i
 After=network-online.target docker.service
@@ -14,13 +14,23 @@ Requires=docker.service
 User=dev
 Group=dev
 WorkingDirectory=/home/dev/flare-actions
+# Defaults; /etc/flare-runner/runner.env overrides any of them.
 Environment=FLARE_LABELS=bigmem,docker
 Environment=FLARE_DEFAULT_CONTAINER=node:24-bookworm
 Environment="FLARE_CONTAINER_ARGS=--user 1000:1000 -e HOME=/tmp --memory 6g --cpus 2 --pids-limit 4096"
-ExecStart=/usr/bin/npm run runner
+EnvironmentFile=-/etc/flare-runner/runner.env
+# Per-seat job root, wiped on start so a crash never leaks checkouts.
+Environment=FLARE_WORK_DIR=/var/lib/flare/work/%i
+# node directly (not `npm run`) so SIGTERM reaches the runner: the first
+# signal drains (finish the running job, claim nothing new).
+ExecStart=/usr/bin/env node --experimental-strip-types apps/runner/src/index.ts
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=45min
 Restart=always
 RestartSec=10
 NoNewPrivileges=true
+SyslogIdentifier=flare-runner-%i
 
 [Install]
 WantedBy=multi-user.target
