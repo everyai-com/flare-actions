@@ -1,3 +1,4 @@
+import type { AnalyticsSink } from "../../worker/src/platform";
 import {
   appendJobLog,
   claimJob,
@@ -216,7 +217,7 @@ export interface SeatDeps {
   browser?: BrowserDriver;
   // Analytics Engine dataset for CI lifecycle events. Absent = the
   // seats worker has no dataset binding; emission skips silently.
-  analytics?: AnalyticsEngineDataset | undefined;
+  analytics?: AnalyticsSink | undefined;
   // Basin Pipeline sink for the same events (cold storage). Absent =
   // no CI_EVENTS stream binding; emission skips silently.
   basin?: BasinSink | undefined;

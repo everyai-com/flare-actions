@@ -46,7 +46,7 @@ export interface BlobListResult {
 
 export interface BlobStore {
   get(key: string, options?: { range?: { offset: number; length: number } }): Promise<BlobObjectBody | null>;
-  put(key: string, value: ReadableStream | ArrayBuffer | string, options?: { httpMetadata?: BlobHttpMetadata }): Promise<unknown>;
+  put(key: string, value: ReadableStream | ArrayBuffer | ArrayBufferView | string, options?: { httpMetadata?: BlobHttpMetadata }): Promise<unknown>;
   delete(keys: string | string[]): Promise<void>;
   list(options?: { prefix?: string; limit?: number; cursor?: string }): Promise<BlobListResult>;
 }

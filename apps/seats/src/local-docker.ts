@@ -123,10 +123,14 @@ export class LocalContainer implements ContainerCtl {
   private pendingDestroy: Promise<void> | null = null;
   private readonly image: string;
   private readonly runner: LocalRunner;
+  // Extra `docker run` flags (resource limits, --runtime=runsc, ...),
+  // inserted before the image; the VM seat pool sets them.
+  private readonly runArgs: string[];
 
-  constructor(image: string, runner: LocalRunner = nodeRunner()) {
+  constructor(image: string, runner: LocalRunner = nodeRunner(), runArgs: string[] = []) {
     this.image = image;
     this.runner = runner;
+    this.runArgs = runArgs;
   }
 
   get running(): boolean {
@@ -156,6 +160,7 @@ export class LocalContainer implements ContainerCtl {
     }
     for (const [k, v] of argv) args.push("-e", `${k}=${v}`);
     const entrypoint = opts?.entrypoint;
+    args.push(...this.runArgs);
     if (entrypoint && entrypoint.length > 0) args.push("--entrypoint", entrypoint[0]);
     args.push(opts?.image ?? this.image);
     if (entrypoint && entrypoint.length > 1) args.push(...entrypoint.slice(1));

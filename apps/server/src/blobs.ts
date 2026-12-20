@@ -67,7 +67,7 @@ export class FsBlobStore implements BlobStore {
 
   async put(
     key: string,
-    value: ReadableStream | ArrayBuffer | string,
+    value: ReadableStream | ArrayBuffer | ArrayBufferView | string,
     options?: { httpMetadata?: { contentType?: string } },
   ): Promise<BlobObjectInfo> {
     const name = encodeKey(key);
@@ -75,8 +75,13 @@ export class FsBlobStore implements BlobStore {
     const hash = createHash("md5");
     const fh = await open(tmp, "w");
     try {
-      if (typeof value === "string" || value instanceof ArrayBuffer) {
-        const bytes = typeof value === "string" ? new TextEncoder().encode(value) : new Uint8Array(value);
+      if (typeof value === "string" || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+        const bytes =
+          typeof value === "string"
+            ? new TextEncoder().encode(value)
+            : value instanceof ArrayBuffer
+              ? new Uint8Array(value)
+              : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
         hash.update(bytes);
         await fh.write(bytes);
       } else {
