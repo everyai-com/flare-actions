@@ -9,7 +9,11 @@ type Env = Record<string, string | undefined>;
 // FLARE_CACHE_DIR=/var/lib/flare/cache bind-mounts shared npm, pnpm and
 // Playwright caches into every job container, so installs and browser
 // downloads survive across jobs. Only applies to container steps.
-export function cacheMountArgs(env: Env): string[] {
+// A job's own `container:` image (e.g. mcr.microsoft.com/playwright) may
+// ship browsers at its own PLAYWRIGHT_BROWSERS_PATH; overriding that with
+// the (possibly empty) shared cache hides them, so the Playwright mount
+// is skipped for jobs that bring their own image.
+export function cacheMountArgs(env: Env, ownImage = false): string[] {
   const root = env["FLARE_CACHE_DIR"]?.trim();
   if (!root) return [];
   const mounts: Array<[string, string, string]> = [
@@ -19,6 +23,7 @@ export function cacheMountArgs(env: Env): string[] {
   ];
   const args: string[] = [];
   for (const [dir, key, target] of mounts) {
+    if (ownImage && dir === "ms-playwright") continue;
     args.push("-v", `${join(root, dir)}:${target}`, "-e", `${key}=${target}`);
   }
   return args;
@@ -30,8 +35,8 @@ export function ensureCacheDirs(env: Env): void {
   for (const dir of ["npm", "pnpm", "ms-playwright"]) mkdirSync(join(root, dir), { recursive: true });
 }
 
-export function containerArgsFromEnv(env: Env): string[] {
-  return [...(env["FLARE_CONTAINER_ARGS"] ?? "").split(/\s+/).filter(Boolean), ...cacheMountArgs(env)];
+export function containerArgsFromEnv(env: Env, ownImage = false): string[] {
+  return [...(env["FLARE_CONTAINER_ARGS"] ?? "").split(/\s+/).filter(Boolean), ...cacheMountArgs(env, ownImage)];
 }
 
 export function freeGb(path: string): number {
