@@ -4,6 +4,8 @@
 // include them in the generated Env depending on whether `.dev.vars`
 // exists, so intersect as optional: this compiles in both cases. Run
 // `npm run types` to regenerate bindings after config changes.
+import type { RunQueue, SqlDatabase } from "./platform";
+
 export interface WorkerSecrets {
   GITHUB_WEBHOOK_SECRET?: string;
   RUNNER_TOKEN?: string;
@@ -44,4 +46,7 @@ export interface WorkerSecrets {
   // never couples — at deploy or runtime — to the seats worker.
 }
 
-export type WorkerEnv = Env & WorkerSecrets;
+// DB and RUN_QUEUE are typed as platform ports (the D1 subset the code uses) so a
+// non-Cloudflare host can supply SQLite + its own queue; the CF bindings
+// are assignable (asserted in platform.test.ts).
+export type WorkerEnv = Omit<Env, "DB" | "RUN_QUEUE"> & { DB: SqlDatabase; RUN_QUEUE: RunQueue } & WorkerSecrets;
