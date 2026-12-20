@@ -18,6 +18,7 @@
 // Delivery is at-least-once: a redelivered terminal transition emits
 // twice. Durations derive from stamped row timestamps (stable across
 // duplicates), and run-level queries dedupe by run_id (see docs).
+import type { AnalyticsSink } from "./platform";
 
 export const ANALYTICS_EVENT_DISPATCHED = "run.dispatched";
 export const ANALYTICS_EVENT_RUN_TERMINAL = "run.terminal";
@@ -37,7 +38,7 @@ function num(value: number): number {
 }
 
 function emit(
-  ds: AnalyticsEngineDataset | undefined,
+  ds: AnalyticsSink | undefined,
   event: string,
   blobs: string[],
   doubles: number[],
@@ -51,14 +52,14 @@ function emit(
 }
 
 export function emitRunDispatched(
-  ds: AnalyticsEngineDataset | undefined,
+  ds: AnalyticsSink | undefined,
   e: { repo: string; runId: string; event: string; jobCount: number },
 ): void {
   emit(ds, ANALYTICS_EVENT_DISPATCHED, [blob(e.repo), blob(e.runId), "", "", blob(e.event), ""], [num(e.jobCount), 0]);
 }
 
 export function emitRunTerminal(
-  ds: AnalyticsEngineDataset | undefined,
+  ds: AnalyticsSink | undefined,
   e: { repo: string; runId: string; event: string; status: string; durationMs: number; jobCount: number },
 ): void {
   emit(
@@ -70,7 +71,7 @@ export function emitRunTerminal(
 }
 
 export function emitGhaJobCompleted(
-  ds: AnalyticsEngineDataset | undefined,
+  ds: AnalyticsSink | undefined,
   e: { repo: string; runId: string; jobName: string; conclusion: string; durationMs: number; attempts: number },
 ): void {
   emit(
@@ -82,7 +83,7 @@ export function emitGhaJobCompleted(
 }
 
 export function emitJobTerminal(
-  ds: AnalyticsEngineDataset | undefined,
+  ds: AnalyticsSink | undefined,
   e: { repo: string; runId: string; jobName: string; status: string; durationMs: number; executor: string; attempts: number },
 ): void {
   emit(

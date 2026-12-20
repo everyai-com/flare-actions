@@ -1,3 +1,4 @@
+import type { BlobStore } from "./platform";
 import { getJobsForRun, jobExists, type Db } from "./db";
 
 // R2-backed job artifacts: runners PUT files per job; anyone with read
@@ -18,7 +19,7 @@ function json(data: unknown, status = 200): Response {
 }
 
 export async function handleArtifactPut(
-  bucket: R2Bucket | undefined,
+  bucket: BlobStore | undefined,
   db: Db,
   jobId: string,
   name: string,
@@ -37,7 +38,7 @@ export async function handleArtifactPut(
 }
 
 export async function handleArtifactGet(
-  bucket: R2Bucket | undefined,
+  bucket: BlobStore | undefined,
   jobId: string,
   name: string,
 ): Promise<Response> {
@@ -64,7 +65,7 @@ export interface RunArtifact {
 }
 
 export async function listRunArtifacts(
-  bucket: R2Bucket | undefined,
+  bucket: BlobStore | undefined,
   db: Db,
   runId: string,
 ): Promise<RunArtifact[] | null> {
@@ -88,7 +89,7 @@ export async function listRunArtifacts(
 
 // Delete every artifact under a (pruned) job's prefix. Best-effort by
 // contract: a storage hiccup must never fail the retention sweep.
-export async function deleteJobArtifacts(bucket: R2Bucket | undefined, jobId: string): Promise<number> {
+export async function deleteJobArtifacts(bucket: BlobStore | undefined, jobId: string): Promise<number> {
   if (!bucket) return 0;
   try {
     const listed = await bucket.list({ prefix: `artifacts/${jobId}/` });
@@ -103,7 +104,7 @@ export async function deleteJobArtifacts(bucket: R2Bucket | undefined, jobId: st
 // Cache retention: keys embed lockfile hashes, so old entries are dead
 // weight. Bounded per pass; entries younger than the cutoff stay.
 export async function pruneOldCache(
-  bucket: R2Bucket | undefined,
+  bucket: BlobStore | undefined,
   olderThanDays = 90,
   limit = 1000,
 ): Promise<number> {

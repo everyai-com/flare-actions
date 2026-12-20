@@ -6,6 +6,7 @@
 // Blobs live under sources/<id> in R2, are readable only with run scope,
 // expire with the run (and after 7 days regardless), and extraction
 // guards against traversal on both executors.
+import type { BlobStore } from "./platform";
 
 export const MAX_SOURCE_BYTES = 50 * 1024 * 1024;
 export const MAX_SOURCE_AGE_MS = 7 * 86400000;
@@ -23,7 +24,7 @@ function json(data: unknown, status = 200): Response {
   });
 }
 
-export async function handleSourcePut(bucket: R2Bucket | undefined, request: Request): Promise<Response> {
+export async function handleSourcePut(bucket: BlobStore | undefined, request: Request): Promise<Response> {
   if (!bucket) return json({ error: "source storage not configured" }, 501);
   const declared = request.headers.get("content-length");
   if (!declared || !/^\d+$/.test(declared)) {
@@ -41,7 +42,7 @@ export async function handleSourcePut(bucket: R2Bucket | undefined, request: Req
   return json({ id }, 201);
 }
 
-export async function handleSourceGet(bucket: R2Bucket | undefined, id: string): Promise<Response> {
+export async function handleSourceGet(bucket: BlobStore | undefined, id: string): Promise<Response> {
   if (!bucket) return json({ error: "source storage not configured" }, 501);
   if (!SOURCE_ID_RE.test(id)) return json({ error: "invalid source id" }, 400);
   const obj = await bucket.get(sourceObjectKey(id));
@@ -51,7 +52,7 @@ export async function handleSourceGet(bucket: R2Bucket | undefined, id: string):
   });
 }
 
-export async function deleteSource(bucket: R2Bucket | undefined, id: string): Promise<void> {
+export async function deleteSource(bucket: BlobStore | undefined, id: string): Promise<void> {
   if (!bucket || !SOURCE_ID_RE.test(id)) return;
   try {
     await bucket.delete(sourceObjectKey(id));
@@ -63,7 +64,7 @@ export async function deleteSource(bucket: R2Bucket | undefined, id: string): Pr
 // Sources are throwaway: sweeps delete them once their run is pruned and
 // unconditionally after MAX_SOURCE_AGE_MS, so abandoned uploads cannot
 // grow storage without bound.
-export async function pruneOldSources(bucket: R2Bucket | undefined, limit = 500): Promise<number> {
+export async function pruneOldSources(bucket: BlobStore | undefined, limit = 500): Promise<number> {
   if (!bucket) return 0;
   try {
     const cutoff = Date.now() - MAX_SOURCE_AGE_MS;
