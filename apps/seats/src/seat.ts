@@ -21,6 +21,7 @@ import {
   SEAT_SNAPSHOT_MAX_AGE_MS,
   touchSeatSnapshot,
   updateRunningJob,
+  getSetting,
   type Db,
 } from "../../worker/src/db";
 import {
@@ -34,7 +35,7 @@ import { emitJobTerminal } from "../../worker/src/analytics";
 import { basinJobTerminal, sendBasin, type BasinSink } from "../../worker/src/basin";
 import { requestHeal } from "../../worker/src/heal";
 import { bytesEqual, getInstallationToken, mintAppJwt } from "../../worker/src/github";
-import { reportJobCheck } from "../../worker/src/checks";
+import { PUBLIC_ORIGIN_KEY, reportJobCheck } from "../../worker/src/checks";
 import { notifyRunCompleted, type NotifyMailEnv } from "../../worker/src/notify";
 import { EGRESS_LOG_PATH, EGRESS_SHIM_PATH, countBlockedConnects, parseEgressLog } from "./egress";
 import { isSandboxFsError, type SeatDirBackup, type SeatFiles, type SeatMount } from "./sandbox-fs";
@@ -1754,7 +1755,9 @@ export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOut
           installationId: run.installation_id,
           repo: run.repo,
           sha: run.sha,
-          origin: "",
+          // Seats have no request origin; the main worker records its
+          // public origin (PUBLIC_ORIGIN_KEY) so job statuses link back.
+          origin: (await getSetting(deps.db, PUBLIC_ORIGIN_KEY).catch(() => null)) ?? "",
         },
         { ...job, status: effectiveStatus, result: resultJson },
       );

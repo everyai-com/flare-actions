@@ -1,5 +1,5 @@
 import type { JobRow } from "./db";
-import { getInstallationToken, mintAppJwt } from "./github";
+import { getInstallationToken, mintAppJwt, postCommitStatus } from "./github";
 
 // GitHub Check Runs: per-job checks with a rich output summary, so
 // failures surface on the PR/commit page with the failing command and
@@ -118,6 +118,47 @@ export function checkOutput(job: JobRow): CheckOutput {
   };
 }
 
+// Per-job commit status: one `flare/<job>` context per job, so a red
+// commit says WHICH job failed and why without opening anything. The
+// Statuses API needs only statuses:write — check runs (checks:write)
+// are refused on installs that never re-ran Connect, which left
+// commits with a single context-free "flare-actions" status.
+export function jobStatusContext(job: JobRow): string {
+  const slug = (job.name || job.id.slice(0, 8))
+    .toLowerCase()
+    .replace(/\(shard=(\d+)\/\d+\)/g, "$1")
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `flare/${slug || job.id.slice(0, 8)}`.slice(0, 100);
+}
+
+export function jobStatusState(job: JobRow): "success" | "failure" | "error" {
+  if (job.status === "success" || job.status === "skipped") return "success";
+  if (job.status === "error") return "error";
+  return "failure";
+}
+
+export function jobStatusDescription(job: JobRow): string {
+  const mins = job.started_at && job.finished_at ? (Date.parse(job.finished_at) - Date.parse(job.started_at)) / 60000 : NaN;
+  const took = Number.isFinite(mins) && mins >= 0 ? ` in ${mins < 1 ? "<1" : Math.round(mins)}m` : "";
+  if (job.status === "success") return `Passed${took}`;
+  if (job.status === "skipped") return "Skipped";
+  if (job.status === "cancelled") return "Cancelled";
+  const title = checkOutput(job).title;
+  const name = job.name || job.id.slice(0, 8);
+  const reason = title.startsWith(`${name}: `) ? title.slice(name.length + 2) : title;
+  return `${checkConclusion(job) === "timed_out" ? "Timed out" : "Failed"}${took}: ${reason}`.replace(/\s+/g, " ").slice(0, 140);
+}
+
+// app_settings key holding the main worker's public origin, recorded
+// from verified webhooks so the seats worker (no request) can link too.
+export const PUBLIC_ORIGIN_KEY = "public_origin";
+
+export function jobRunUrl(origin: string | undefined, runId: string): string | undefined {
+  if (!origin) return undefined;
+  return `${origin.replace(/\/$/, "")}/dashboard#/runs/${encodeURIComponent(runId)}`;
+}
+
 export interface CheckEnv {
   appId?: string;
   privateKey?: string;
@@ -134,6 +175,11 @@ export async function reportJobCheck(env: CheckEnv, job: JobRow): Promise<boolea
     const jwt = await mintAppJwt(env.appId, env.privateKey);
     const token = await getInstallationToken(jwt, env.installationId);
     if (!token) return false;
+    const statusOk = await postCommitStatus(token, env.repo, env.sha, jobStatusState(job), jobRunUrl(env.origin, job.run_id), {
+      context: jobStatusContext(job),
+      description: jobStatusDescription(job),
+    }).catch(() => false);
+    console.log(JSON.stringify({ level: statusOk ? "info" : "warn", msg: "github job status posted", ok: statusOk, repo: env.repo, job: job.id }));
     const output = checkOutput(job);
     const res = await fetch(`https://api.github.com/repos/${env.repo}/check-runs`, {
       method: "POST",
@@ -150,7 +196,7 @@ export async function reportJobCheck(env: CheckEnv, job: JobRow): Promise<boolea
         conclusion: checkConclusion(job),
         ...(job.started_at ? { started_at: job.started_at } : {}),
         ...(job.finished_at ? { completed_at: job.finished_at } : {}),
-        ...(env.origin ? { details_url: `${env.origin.replace(/\/$/, "")}/dashboard` } : {}),
+        ...(env.origin ? { details_url: jobRunUrl(env.origin, job.run_id) } : {}),
         output: {
           title: output.title,
           summary: output.summary,

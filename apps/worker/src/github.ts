@@ -127,6 +127,7 @@ export async function postCommitStatus(
   sha: string,
   state: "pending" | "success" | "failure" | "error",
   targetUrl?: string,
+  opts: { context?: string; description?: string } = {},
 ): Promise<boolean> {
   const res = await fetch(`https://api.github.com/repos/${repo}/statuses/${sha}`, {
     method: "POST",
@@ -138,8 +139,9 @@ export async function postCommitStatus(
     },
     body: JSON.stringify({
       state,
-      context: "flare-actions",
+      context: opts.context ?? "flare-actions",
       target_url: targetUrl,
+      ...(opts.description ? { description: opts.description.slice(0, 140) } : {}),
     }),
   });
   return res.ok;

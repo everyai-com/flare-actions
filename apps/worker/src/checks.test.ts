@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { checkAnnotations, checkConclusion, checkOutput, reportJobCheck } from "./checks";
+import { checkAnnotations, checkConclusion, checkOutput, jobStatusContext, jobStatusDescription, reportJobCheck } from "./checks";
 import type { JobRow } from "./db";
 
 function jobRow(over: Partial<JobRow> = {}): JobRow {
@@ -117,9 +117,14 @@ describe("reportJobCheck", () => {
     const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(bin)}\n-----END PRIVATE KEY-----\n`;
 
     const calls: { url: string; body: Record<string, unknown> }[] = [];
+    const statuses: { url: string; body: Record<string, unknown> }[] = [];
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/access_tokens")) return new Response(JSON.stringify({ token: "ghs_test" }), { status: 201 });
+      if (url.includes("/statuses/")) {
+        statuses.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+        return new Response("{}", { status: 201 });
+      }
       if (url.endsWith("/check-runs")) {
         calls.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
         return new Response("{}", { status: 201 });
@@ -142,7 +147,16 @@ describe("reportJobCheck", () => {
     expect(calls[0].body.head_sha).toBe("abc123");
     expect(calls[0].body.status).toBe("completed");
     expect(calls[0].body.conclusion).toBe("failure");
-    expect(calls[0].body.details_url).toBe("https://ci.example.com/dashboard");
+    expect(calls[0].body.details_url).toBe("https://ci.example.com/dashboard#/runs/run-1");
+    // One per-job commit status alongside the check run.
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0].url).toBe("https://api.github.com/repos/o/r/statuses/abc123");
+    expect(statuses[0].body).toEqual({
+      state: "failure",
+      context: "flare/test",
+      target_url: "https://ci.example.com/dashboard#/runs/run-1",
+      description: "Failed in 1m: `npm test` failed (exit 1)",
+    });
     const output = calls[0].body.output as { title: string; summary: string; annotations?: { path: string; start_line: number }[] };
     expect(output.title).toContain("npm test");
     expect(output.summary).toContain("expected 3, got 2");
@@ -159,5 +173,19 @@ describe("reportJobCheck", () => {
     expect(
       await reportJobCheck({ appId: "42", privateKey: "not-a-key", installationId: 7, repo: "o/r", sha: "x" }, jobRow()),
     ).toBe(false);
+  });
+});
+
+describe("per-job status", () => {
+  it("names shards compactly", () => {
+    expect(jobStatusContext(jobRow({ name: "unit (shard=3/5)" }))).toBe("flare/unit-3");
+    expect(jobStatusContext(jobRow({ name: "Lint & Types" }))).toBe("flare/lint-types");
+  });
+
+  it("describes outcomes within 140 chars", () => {
+    const passed = jobRow({ status: "success", started_at: "2026-12-20T00:00:00.000Z", finished_at: "2026-12-20T00:08:10.000Z" });
+    expect(jobStatusDescription(passed)).toBe("Passed in 8m");
+    const long = jobRow({ result: JSON.stringify({ steps: [{ command: "x".repeat(300), exitCode: 2, output: "" }] }) });
+    expect(jobStatusDescription(long).length).toBeLessThanOrEqual(140);
   });
 });
