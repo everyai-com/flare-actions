@@ -2374,3 +2374,30 @@ export async function listLongRunningJobs(db: Db, repo: string, cutoffIso: strin
     .all<RunningJobRow>();
   return res.results;
 }
+
+// Queued jobs that a seat wake may have missed (a lost queue message, a
+// seats outage, a deploy gap): queued past `olderThanMs`, younger than
+// `maxAgeMs`, with no wake enqueued in the last `olderThanMs`. Oldest
+// first, bounded, so the per-minute cron re-wakes a trickle — never a
+// thundering herd of containers.
+export async function findStrandedQueuedJobs(
+  db: Db,
+  now: number,
+  opts: { olderThanMs: number; maxAgeMs: number; limit: number },
+): Promise<string[]> {
+  const cutoff = new Date(now - opts.olderThanMs).toISOString();
+  const floor = new Date(now - opts.maxAgeMs).toISOString();
+  const { results } = await db
+    .prepare(
+      `SELECT j.id AS id FROM jobs j
+       WHERE j.status = 'queued' AND j.created_at < ? AND j.created_at > ?
+         AND NOT EXISTS (
+           SELECT 1 FROM audit_log a
+           WHERE a.created_at > ? AND a.actor = 'seat-wake' AND a.target = j.id
+         )
+       ORDER BY j.created_at ASC LIMIT ?`,
+    )
+    .bind(cutoff, floor, cutoff, opts.limit)
+    .all<{ id: string }>();
+  return results.map((r) => r.id);
+}
