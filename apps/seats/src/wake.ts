@@ -12,6 +12,7 @@ export type SeatStub = { fetch(req: Request): Promise<Response> };
 
 export const SEAT_UNCONFIGURED = "seat_unconfigured";
 
+// status 202 = handed off: the seat is still running the job.
 export type WakeOutcome = { action: "ack" | "retry"; via: "v2" | "v1"; status: number };
 
 function runRequest(jobId: string): Request {
@@ -36,8 +37,33 @@ export async function runOnSeat(jobId: string, v2: SeatStub, v1: SeatStub): Prom
   return { res: await v1.fetch(runRequest(jobId)), via: "v1" };
 }
 
+// How long a queue wake waits for the seat's answer before handing the
+// job off. Seats answer fast when they refuse (unconfigured, ineligible,
+// claim lost, saturated) and only stay open while a job RUNS; the DO
+// keeps running after the caller lets go (pending I/O + its alarm keep
+// it alive). Awaiting whole jobs pinned the consumer at concurrency 1,
+// so ~10 jobs ran at once fleet-wide and the backlog crawled.
+export const WAKE_HANDOFF_MS = 20_000;
+
 /** Decide what a queue wake does with the seat's answer: 5xx retries, anything else acks. */
-export async function deliverWake(jobId: string, v2: SeatStub, v1: SeatStub): Promise<WakeOutcome> {
-  const { res, via } = await runOnSeat(jobId, v2, v1);
-  return { action: res.status >= 500 ? "retry" : "ack", via, status: res.status };
+export async function deliverWake(
+  jobId: string,
+  v2: SeatStub,
+  v1: SeatStub,
+  handoffMs: number = WAKE_HANDOFF_MS,
+): Promise<WakeOutcome> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const handedOff = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), handoffMs);
+  });
+  const answered = runOnSeat(jobId, v2, v1);
+  // The seat may still settle after the hand-off; never leave that rejection unhandled.
+  answered.catch(() => undefined);
+  try {
+    const out = await Promise.race([answered, handedOff]);
+    if (out === null) return { action: "ack", via: "v2", status: 202 };
+    return { action: out.res.status >= 500 ? "retry" : "ack", via: out.via, status: out.res.status };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

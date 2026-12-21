@@ -35,4 +35,13 @@ describe("deliverWake", () => {
   it("acks 4xx (bad wake payloads never loop)", async () => {
     expect((await deliverWake("j", stub(400), stub(200))).action).toBe("ack");
   });
+
+  it("hands off (acks) a seat still running the job after the hand-off window", async () => {
+    const running: SeatStub = { fetch: () => new Promise<Response>(() => undefined) };
+    expect(await deliverWake("j", running, stub(200), 10)).toEqual({ action: "ack", via: "v2", status: 202 });
+  });
+
+  it("still retries a seat that fails inside the window", async () => {
+    expect((await deliverWake("j", stub(500), stub(200), 1000)).action).toBe("retry");
+  });
 });
