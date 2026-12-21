@@ -13,8 +13,13 @@ FROM node:26-slim
 # change here, same as the egress shim.
 COPY --from=docker.io/cloudflare/sandbox:1.0.0 /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
 COPY egress.c /tmp/egress.c
+# python3-pip puts `pip`/`pip3` on PATH so GitHub-style `pip install x`
+# steps work (setup-python images ship pip; exit 127 without it). Debian
+# marks the system Python externally managed (PEP 668); seats are
+# throwaway per-job containers, so let pip install into it like GHA does.
+ENV PIP_BREAK_SYSTEM_PACKAGES=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
-  git python3 ca-certificates bash tar procps gcc libc6-dev fuse3 s3fs \
+  git python3 python3-pip python3-venv ca-certificates bash tar procps gcc libc6-dev fuse3 s3fs \
   && mkdir -p /opt/flare \
   && gcc -O2 -Wall -Wextra -shared -fPIC -o /opt/flare/egress.so /tmp/egress.c -ldl \
   && rm /tmp/egress.c \

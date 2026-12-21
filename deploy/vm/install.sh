@@ -48,6 +48,7 @@ echo "host: ${CPUS} vCPU, ${MEM_GB} GB -> ${SEATS} seat(s) at ${SEAT_CPU} CPU / 
 run usermod -aG docker "$RUN_USER"
 run install -d -o "$RUN_USER" -g "$RUN_USER" /var/lib/flare /var/lib/flare/work /var/lib/flare/cache
 run install -d -m 755 /etc/flare-runner
+run docker build -q -t flare-job:bookworm -f "$HERE/Dockerfile.job" "$HERE"
 
 if [ ! -f /etc/flare-runner/runner.env ] || [ "$FORCE_ENV" = 1 ]; then
   sed -e "s|--user 1000:1000|--user $UID_GID|" \
@@ -55,6 +56,8 @@ if [ ! -f /etc/flare-runner/runner.env ] || [ "$FORCE_ENV" = 1 ]; then
       "$HERE/runner.env.example" | write /etc/flare-runner/runner.env 644
 else
   echo "keeping /etc/flare-runner/runner.env (--force-env to regenerate)"
+  # Upgrade the old pip-less default in place; a custom image stays.
+  [ "$DRY" = 1 ] || sed -i 's|^FLARE_DEFAULT_CONTAINER=node:24-bookworm$|FLARE_DEFAULT_CONTAINER=flare-job:bookworm|' /etc/flare-runner/runner.env
 fi
 
 sed -e "s|^User=dev|User=$RUN_USER|" -e "s|^Group=dev|Group=$RUN_USER|" \
