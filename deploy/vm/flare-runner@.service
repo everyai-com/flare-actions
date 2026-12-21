@@ -16,7 +16,7 @@ Group=dev
 WorkingDirectory=/home/dev/flare-actions
 # Defaults; /etc/flare-runner/runner.env overrides any of them.
 Environment=FLARE_LABELS=bigmem,docker
-Environment=FLARE_DEFAULT_CONTAINER=node:24-bookworm
+Environment=FLARE_DEFAULT_CONTAINER=flare-job:bookworm
 Environment="FLARE_CONTAINER_ARGS=--user 1000:1000 -e HOME=/tmp --memory 6g --cpus 2 --pids-limit 4096"
 EnvironmentFile=-/etc/flare-runner/runner.env
 # Per-seat job root, wiped on start so a crash never leaks checkouts.
