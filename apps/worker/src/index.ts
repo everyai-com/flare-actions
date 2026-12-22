@@ -171,7 +171,7 @@ import {
 } from "./pipeline";
 import { applyRepoEgressPolicy, EgressPolicyViolationError } from "./egress-policy";
 import { buildCompatJobs, fetchWorkflowFiles, type WorkflowEventContext } from "./actionsCompat";
-import { promoteBlockedJobs, maybeRetryJob, reportGitHubStatus, requeueStaleJobs, triageAndStore } from "./finish";
+import { promoteBlockedJobs, maybeRetryJob, reportCommitSummary, reportGitHubStatus, requeueStaleJobs, triageAndStore } from "./finish";
 import {
   DEFAULT_NOTIFY_PREFS,
   notifyMessage,
@@ -1520,16 +1520,15 @@ async function handleStatusCallback(
     // still apply).
     const skipsGitHub = run.event === "source" || run.event === ARTIFACTS_EVENT;
     if (!skipsGitHub && (body.status === "success" || body.status === "failure" || body.status === "error")) {
-      const ghState = body.status === "success" ? "success" : "failure";
+      // Commit summary from every job on the commit (not this job alone).
       const creds = await getAppCreds(env);
       ctx.waitUntil(
-        reportGitHubStatus({
+        reportCommitSummary(env.DB, {
           appId: creds?.appId,
           privateKey: creds?.privateKey,
           installationId: run.installation_id,
           repo: run.repo,
           sha: run.sha,
-          state: ghState,
         }),
       );
     }
@@ -3344,6 +3343,19 @@ export default {
         }
         await audit(env.DB, ident.actor, "job.rerun", rerunMatch[2]);
         await wakeSeat(env, rerunMatch[2]);
+        // A rerun reopens the commit: the summary goes back to pending.
+        if (rerunRun.event !== "source" && rerunRun.event !== ARTIFACTS_EVENT) {
+          const rerunCreds = await getAppCreds(env);
+          ctx.waitUntil(
+            reportCommitSummary(env.DB, {
+              appId: rerunCreds?.appId,
+              privateKey: rerunCreds?.privateKey,
+              installationId: rerunRun.installation_id,
+              repo: rerunRun.repo,
+              sha: rerunRun.sha,
+            }),
+          );
+        }
         return json({ ok: true });
       }
       // Shared-warm-cache stats come before the key matcher below —
