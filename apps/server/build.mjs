@@ -10,9 +10,7 @@ import { fileURLToPath } from "node:url";
 const here = dirname(fileURLToPath(import.meta.url));
 const out = join(here, "dist");
 mkdirSync(out, { recursive: true });
-await build({
-  entryPoints: [join(here, "src/serve.ts")],
-  outfile: join(out, "server.mjs"),
+const common = {
   bundle: true,
   platform: "node",
   format: "esm",
@@ -22,6 +20,9 @@ await build({
   external: ["node:*"],
   banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
   logLevel: "warning",
-});
+};
+await build({ ...common, entryPoints: [join(here, "src/serve.ts")], outfile: join(out, "server.mjs") });
+// Seats' Docker API allowlist proxy: same image, its own compose service.
+await build({ ...common, entryPoints: [join(here, "src/docker-proxy-main.ts")], outfile: join(out, "docker-proxy.mjs") });
 cpSync(join(here, "../worker/migrations"), join(out, "migrations"), { recursive: true });
 console.log("built", join(out, "server.mjs"));
