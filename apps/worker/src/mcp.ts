@@ -1,3 +1,4 @@
+import type { BlobStore } from "./platform";
 import { McpServer, ProtocolError, SUPPORTED_PROTOCOL_VERSIONS, type CallToolResult } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import {
@@ -392,7 +393,7 @@ export interface McpDeps {
   repos?: string[];
   isAdmin?: boolean;
   // R2 bucket for the artifact tools (env.CACHE); unset = unconfigured.
-  artifacts?: R2Bucket;
+  artifacts?: BlobStore;
   // Artifacts namespace: tournaments scope as `namespace/source_repo`.
   artifactsNamespace?: string;
   // Env-provided AI Gateway id for generate_pipeline (D1 fills the gap

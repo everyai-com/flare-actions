@@ -4,8 +4,8 @@
 //   DB          → SqliteD1 (node:sqlite, migrations applied at boot)
 //   RUN_QUEUE   → in-process no-op sender (runners pull from the DB;
 //                 the CF consumer only logs) — DB queue lands in task 9
-//   CACHE       → unset until the blob adapter (task 8): cache /
-//                 artifacts / sources answer 501 like a fork without R2
+//   CACHE       → FsBlobStore under FLARE_BLOB_DIR (cache, artifacts,
+//                 sources, test reports)
 //   cron        → in-process minute tick calling the Worker's scheduled()
 // Durable Objects, Workflows, Artifacts, Email, AI, Analytics are unset
 // (forge deferred; the rest already degrade to skip).
@@ -17,10 +17,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import worker from "../../worker/src/index.ts";
 import type { WorkerEnv } from "../../worker/src/env.ts";
 import { SqliteD1, applyMigrations } from "./sqlite.ts";
+import { FsBlobStore } from "./blobs.ts";
 
 export interface ServerConfig {
   port: number;
   dbPath: string;
+  blobDir: string;
   migrationsDir: string;
   publicUrl: string | undefined;
   secrets: Record<string, string | undefined>;
@@ -75,6 +77,7 @@ export function buildEnv(cfg: ServerConfig, db: SqliteD1): WorkerEnv {
   const env: Partial<WorkerEnv> & Record<string, unknown> = {
     DB: db,
     RUN_QUEUE: runQueue,
+    CACHE: new FsBlobStore(cfg.blobDir),
     ENVIRONMENT: "production",
   };
   for (const key of SECRET_KEYS) {

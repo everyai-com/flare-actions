@@ -12,7 +12,7 @@ WORKDIR /app
 COPY --from=build /src/apps/server/dist ./
 RUN mkdir -p /data && chown node:node /data
 USER node
-ENV PORT=8787 FLARE_DB_PATH=/data/flare.db NODE_ENV=production
+ENV PORT=8787 FLARE_DB_PATH=/data/flare.db FLARE_BLOB_DIR=/data/blobs NODE_ENV=production
 VOLUME ["/data"]
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=3s CMD node -e "fetch('http://127.0.0.1:'+process.env.PORT+'/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
