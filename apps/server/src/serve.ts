@@ -15,6 +15,7 @@ const server = startServer({
   dbPath: e.FLARE_DB_PATH ?? "/var/lib/flare/flare.db",
   blobDir: e.FLARE_BLOB_DIR ?? "/var/lib/flare/blobs",
   forgeDir: e.FLARE_FORGE_DIR,
+  gitDir: e.FLARE_GIT_DIR,
   migrationsDir: e.FLARE_MIGRATIONS_DIR ?? join(here, "migrations"),
   publicUrl: e.PUBLIC_URL,
   secrets: e,

@@ -8,6 +8,8 @@ COPY packages ./packages
 RUN npm ci --ignore-scripts && node apps/server/build.mjs
 
 FROM node:22-slim
+# git: the Artifacts store (bare repos + smart HTTP via git http-backend).
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /src/apps/server/dist ./
 RUN mkdir -p /data && chown node:node /data
