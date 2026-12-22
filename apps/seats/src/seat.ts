@@ -25,6 +25,8 @@ import {
   type Db,
   getSetting,
   setSetting,
+  countRunningJobs,
+  topQueuedSeatJob,
 } from "../../worker/src/db";
 import {
   maybeRetryJob,
@@ -65,7 +67,7 @@ import {
 import { buildFlareEnv, cacheObjectKey } from "../../../packages/runner-sdk/src/parity";
 
 // Max concurrently running jobs before seats defer claims (re-wake in 60s).
-export const SEAT_MAX_RUNNING = 20;
+export const SEAT_MAX_RUNNING = 40;
 
 // How long a failed lazy mirror sync routes a repo straight to GitHub.
 export const MIRROR_SKIP_MS = 24 * 60 * 60 * 1000;
@@ -497,6 +499,19 @@ export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOut
   const planCap = deps.hosted === true ? await cloudRunningCap(deps.db) : null;
   const seatCap = deps.maxRunning ?? SEAT_MAX_RUNNING;
   const maxRunning = planCap === null ? seatCap : Math.min(planCap, seatCap);
+  // Last free slot goes to the most urgent job: when the fleet is one
+  // short of its cap, a job that is not the top of the queue (priority,
+  // then age) defers and wakes the top job instead of racing for it.
+  if (maxRunning !== null && (await countRunningJobs(deps.db)) >= maxRunning - 1) {
+    const top = await topQueuedSeatJob(deps.db, jobId);
+    if (top && top.priority > (job.priority ?? 0)) {
+      if (deps.seatQueue) {
+        await deps.seatQueue.send({ jobId: top.id });
+        await deps.seatQueue.send({ jobId }, { delaySeconds: 60 });
+      }
+      return { status: "skipped", jobId, detail: `yielded last seat to higher-priority job ${top.id}` };
+    }
+  }
   if (!(await claimJob(deps.db, jobId, maxRunning))) {
     // Seat cap or hosted plan saturated: leave the job queued and re-wake later
     // (same 30-minute run-age horizon as capacity releases).

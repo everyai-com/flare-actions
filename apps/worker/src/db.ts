@@ -2401,3 +2401,23 @@ export async function findStrandedQueuedJobs(
     .all<{ id: string }>();
   return results.map((r) => r.id);
 }
+
+// Highest-priority queued job a seat could run (oldest first within a
+// priority), excluding `exceptId`. Seat eligibility is approximated in
+// SQL: linux/unlabelled, no `container` or `services`. Used when the
+// seat fleet is at its last free slot, so that slot goes to the most
+// urgent job rather than whichever wake arrived first.
+export async function topQueuedSeatJob(
+  db: Db,
+  exceptId: string,
+): Promise<{ id: string; priority: number } | null> {
+  return await db
+    .prepare(
+      `SELECT id, priority FROM jobs
+       WHERE status = 'queued' AND id != ? AND labels IN ('', 'linux')
+         AND definition NOT LIKE '%"container"%' AND definition NOT LIKE '%"services"%'
+       ORDER BY priority DESC, created_at ASC LIMIT 1`,
+    )
+    .bind(exceptId)
+    .first<{ id: string; priority: number }>();
+}
