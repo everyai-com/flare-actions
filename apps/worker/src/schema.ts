@@ -53,6 +53,8 @@ export const SCHEMA_STATEMENTS = [
     updated_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_jobs_run_status ON jobs(run_id, status)`,
+  // Seat hot path filters jobs by status (count running, top queued, claim cap).
+  `CREATE INDEX IF NOT EXISTS idx_jobs_status_priority_created ON jobs(status, priority DESC, created_at)`,
   `CREATE TABLE IF NOT EXISTS api_tokens (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
