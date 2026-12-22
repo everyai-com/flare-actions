@@ -13,6 +13,7 @@ moving Flare off Cloudflare.
 | Lock (`LockManager`) | `KeyedMutex`, in-process per-key | ready; forge DOs still deferred |
 | Email | SMTP via nodemailer when `SMTP_HOST` is set (any provider) | done |
 | Analytics | `node_analytics` table, 90-day prune | done |
+| Seats (managed executor) | `SeatPool`: one resource-limited Docker container per job via `runSeatJob` | `FLARE_SEAT_IMAGE` (pinned) + `FLARE_SEATS` |
 | AI (triage/heal) | off (Workers AI was removed; both skip) | off by default |
 | Durable Objects / Workflows (forge) | stubbed, deferred | — |
 
@@ -27,3 +28,12 @@ Env: `PORT` (8787), `FLARE_DB_PATH` (`/var/lib/flare/flare.db`),
 `PUBLIC_URL` (origin behind the proxy), `FLARE_CRON=0` to disable the
 tick, plus the usual Worker secrets. `SECRETS_KEY` is required here: there
 is no D1-held key fallback. `GET /healthz` answers `ok`.
+
+Seats: `FLARE_SEAT_IMAGE` (pinned tag/digest; e.g. built from
+`apps/seats/Dockerfile`), `FLARE_SEATS` slots (default 2), per-container
+`FLARE_SEAT_CPUS` (2), `FLARE_SEAT_MEMORY` (6g), `FLARE_SEAT_PIDS` (4096),
+`FLARE_SEAT_RUNTIME=runsc` for gVisor. The server needs the Docker CLI and
+daemon access; job containers never get the socket. Not yet off
+Cloudflare: snapshots, retain-on-failure SSH, Artifacts mirrors, browser
+checks. Real-Docker e2e: `FLARE_SEAT_E2E_IMAGE=<img> npx vitest run
+apps/server/src/seats.docker.test.ts`.
