@@ -104,6 +104,7 @@ import {
   usageStats,
   findStrandedQueuedJobs,
 } from "./db";
+import { RECOVER_CHECKED_AT, RECOVER_INTERVAL_MS, RECOVER_SETTING, recoverEnabledRepos, recoverMissedWebhooks, toOpenPull, type OpenPull } from "./recover";
 import { commitFilesToNewBranch, deleteRunner, fetchChangedFiles, fetchJobLogDigest, generateJitConfig, getDefaultBranch, getInstallationToken, getPullRequestHead, getRepoTreePaths, listMergedPulls, MAX_CHANGED_FILES, mergePullRequest, mintAppJwt, openDraftPullRequest, resolveRefToSha, resolveRunnerGroupId, updatePullRequestBranch, verifyGitHubSignature } from "./github";
 import { processHealClaims, requestHeal } from "./heal";
 import { DASHBOARD_HTML } from "./dashboard";
@@ -1896,6 +1897,52 @@ async function dispatchRun(
     sendBasin(basin, basinRunDispatched({ repo: input.repo, runId, event: input.event ?? "dispatch", jobCount: jobIds.length }));
   }
   return { runId, jobIds, queuedIds, profile, reused };
+}
+
+async function recoverMissedWebhookRuns(env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
+  const raw = await getSetting(env.DB, RECOVER_SETTING);
+  if (!raw) return;
+  const last = await getSetting(env.DB, RECOVER_CHECKED_AT);
+  if (last && Date.now() - Date.parse(last) < RECOVER_INTERVAL_MS) return;
+  await setSetting(env.DB, RECOVER_CHECKED_AT, new Date().toISOString());
+  const weekAgo = new Date(Date.now() - 7 * 86_400_000).toISOString();
+  const active = await env.DB.prepare("SELECT DISTINCT repo FROM runs WHERE created_at >= ? AND event IN ('push', 'pull_request') LIMIT 50")
+    .bind(weekAgo)
+    .all<{ repo: string }>();
+  const repos = recoverEnabledRepos(raw, active.results.map((r) => r.repo));
+  if (repos.length === 0) return;
+  const recovered = await recoverMissedWebhooks(
+    {
+      listOpenPulls: async (repo) => {
+        const token = await mintInstallationTokenFor(env, await latestInstallationId(env.DB, repo));
+        if (!token) return null;
+        const res = await fetch(`https://api.github.com/repos/${repo}/pulls?state=open&per_page=100`, {
+          headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "flare-actions" },
+        });
+        if (!res.ok) return null;
+        const body: unknown = await res.json().catch(() => null);
+        if (!Array.isArray(body)) return null;
+        return body.map(toOpenPull).filter((p): p is OpenPull => p !== null);
+      },
+      hasRunForSha: async (repo, sha) =>
+        (await env.DB.prepare("SELECT 1 AS x FROM runs WHERE repo = ? AND sha = ? LIMIT 1").bind(repo, sha).first<{ x: number }>()) !== null,
+      hasRunForBranch: async (repo, branch) =>
+        (await env.DB.prepare("SELECT 1 AS x FROM runs WHERE repo = ? AND branch = ? LIMIT 1").bind(repo, branch).first<{ x: number }>()) !== null,
+      dispatch: async (repo, pull) => {
+        if (await isRepoPaused(env.DB, repo)) return null;
+        const verdict = await budgetVerdict(env, repo);
+        if (verdict?.mode === "block") return null;
+        if (await cloudVerdict(env)) return null;
+        const out = await dispatchRun(env, { repo, sha: pull.headSha, ref: pull.headRef, event: "pull_request" }, basinSink(env, ctx));
+        for (const jobId of out.queuedIds) await wakeSeat(env, jobId);
+        await audit(env.DB, "system", "webhook.recovered", `${repo}#${pull.number} ${pull.headSha.slice(0, 12)} ${out.runId}`);
+        return out.runId;
+      },
+    },
+    repos,
+    Date.now(),
+  );
+  if (recovered.length > 0) log("warn", "lost webhooks recovered", { count: recovered.length, recovered });
 }
 
 // A rerun spends compute like a dispatch, so it passes the same gates
@@ -4996,6 +5043,13 @@ export default {
         if (stranded.length > 0) log("info", "stranded jobs re-woken", { count: stranded.length });
       } catch (err) {
         log("warn", "stranded re-wake failed", { error: String(err) });
+      }
+      // Lost-webhook recovery: open PR heads with no run after 10 min get
+      // a normal run. Opt-in per repo, gated to one pass per 10 minutes.
+      try {
+        await recoverMissedWebhookRuns(env, ctx);
+      } catch (err) {
+        log("warn", "lost-webhook recovery failed", { error: String(err) });
       }
       // Hourly fleet check: usage anomalies + flaky auto-quarantine. One
       // gate row keeps it to at most once an hour regardless of ticks.
