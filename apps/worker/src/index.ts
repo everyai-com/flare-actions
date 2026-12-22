@@ -79,6 +79,7 @@ import {
   rerunJob,
   revokeToken,
   rollupRunStatus,
+  setJobStatus,
   saveTestReport,
   saveTestSelection,
   setMonitorEnabled,
@@ -267,6 +268,7 @@ import { MemoryFS } from "./memory-fs";
 import { registerTrainDispatch, runTrainTick } from "./train-workflow";
 import { cronMatches, validateCron } from "./cron";
 import { PUBLIC_ORIGIN_KEY, reportJobCheck } from "./checks";
+import { ONE_RUN_SETTING, oneRunSkip } from "./onerun";
 import {
   evaluateDurationMonitors,
   evaluateResultMonitors,
@@ -1220,6 +1222,24 @@ async function handleWebhook(request: Request, env: WorkerEnv, ctx: ExecutionCon
       log("warn", "run skipped: egress policy violation", { repo, jobs: violating });
       return json({ skipped: "egress-policy", jobs: violating }, 200);
     }
+    // One run per commit (opt-in per repo): skip when a push/PR run of
+    // this exact commit already exists and holds every job this event
+    // would run (job-set guard; see onerun.ts for the cases).
+    const covering = await oneRunSkip(env.DB, {
+      enabledRaw: await getSetting(env.DB, ONE_RUN_SETTING),
+      repo,
+      sha,
+      event,
+      branch,
+      defaultBranch: payload.repository?.default_branch,
+      jobNames: webhookJobs.map((j) => j.name),
+    });
+    if (covering) {
+      await audit(env.DB, "system", "webhook.one-run", `${repo}@${sha.slice(0, 12)} ${event} -> ${covering.event} run ${covering.id}`);
+      log("info", "webhook skipped: commit already has a run", { repo, sha, event, runId: covering.id });
+      return json({ skipped: "commit already has a run", runId: covering.id }, 200);
+    }
+
     const { runId, jobIds, queuedIds, blocked, reused } = await createRunAndFanOut(env, {
       repo,
       sha,
@@ -1233,6 +1253,27 @@ async function handleWebhook(request: Request, env: WorkerEnv, ctx: ExecutionCon
       profile: webhookProfile,
       repoEgress: webhookEgress,
     }, basinSink(env, ctx));
+
+    // One run per commit, race close: the push and PR webhooks for one
+    // commit can arrive within milliseconds and both pass the pre-check.
+    // The earliest live run wins; a later twin cancels itself before any
+    // seat is woken.
+    const twin = await oneRunSkip(env.DB, {
+      enabledRaw: await getSetting(env.DB, ONE_RUN_SETTING),
+      repo,
+      sha,
+      event,
+      branch,
+      defaultBranch: payload.repository?.default_branch,
+      jobNames: webhookJobs.map((j) => j.name),
+    });
+    if (twin && twin.id !== runId) {
+      // "skipped", not "cancelled": the commit summary (#57) counts skipped as done.
+      for (const jobId of jobIds) await setJobStatus(env.DB, jobId, "skipped");
+      await rollupRunStatus(env.DB, runId);
+      await audit(env.DB, "system", "webhook.one-run", `${repo}@${sha.slice(0, 12)} ${event} run ${runId} -> ${twin.event} run ${twin.id} (race)`);
+      return json({ skipped: "commit already has a run", runId: twin.id }, 200);
+    }
 
     // Auto-supersede (opt-in): one run per branch head — cancel the
     // still-active jobs of earlier runs on this branch.
