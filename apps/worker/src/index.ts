@@ -655,7 +655,7 @@ export interface GitHubWebhookPayload {
   ref?: string;
   before?: string;
   deleted?: boolean;
-  repository?: { full_name?: string; private?: boolean };
+  repository?: { full_name?: string; private?: boolean; default_branch?: string };
   after?: string;
   installation?: { id?: number };
   pull_request?: {
@@ -1239,15 +1239,12 @@ async function handleWebhook(request: Request, env: WorkerEnv, ctx: ExecutionCon
     if (event === "push" && branch) {
       const supersede = parseSupersedeBranchRuns(await getSetting(env.DB, SETTING_KEYS.supersedeBranchRuns));
       if ("mode" in supersede && supersede.mode === "push") {
-        const cancelled = await cancelSupersededBranchRuns(
-          env.DB,
-          repo,
-          branch,
-          runId,
-          env.ANALYTICS,
-          basinSink(env, ctx),
-          cloudMetering(env),
-        );
+        const cancelled = await cancelSupersededBranchRuns(env.DB, repo, branch, sha, runId, {
+          defaultBranch: payload.repository?.default_branch,
+          analytics: env.ANALYTICS,
+          basin: basinSink(env, ctx),
+          cloud: cloudMetering(env),
+        });
         if (cancelled.length > 0) {
           log("info", "auto-superseded earlier branch runs", { repo, branch, cancelled: cancelled.length });
         }
