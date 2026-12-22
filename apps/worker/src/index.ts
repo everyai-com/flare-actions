@@ -248,7 +248,7 @@ import {
   normalizeRepoPath,
   validateRef,
 } from "./repos";
-import { artifactsRemoteFor, fastForwardPass, resolvePass } from "./promote";
+import { artifactsRemoteForEnv, fastForwardPass, resolvePass } from "./promote";
 import {
   cancelMergeEntry,
   detectMergeCollisions,
@@ -2427,7 +2427,7 @@ export async function runTournamentTick(env: WorkerEnv): Promise<TournamentTickR
       db: env.DB,
       artifacts: env.ARTIFACTS ?? null,
       remoteFor: (repo) =>
-        artifactsRemoteFor(env.ARTIFACTS_ACCOUNT_ID ?? "", env.ARTIFACTS_NAMESPACE ?? "", repo),
+        artifactsRemoteForEnv(env, repo),
       git,
       http,
       fs: () => new MemoryFS(),

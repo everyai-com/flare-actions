@@ -109,7 +109,7 @@ export interface GitArtifactsOptions {
 export class GitArtifacts implements Artifacts {
   readonly root: string;
   private readonly db: SqliteD1;
-  private readonly remoteBase: string;
+  readonly remoteBase: string;
   readonly namespace: string;
 
   constructor(opts: GitArtifactsOptions) {

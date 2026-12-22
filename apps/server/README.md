@@ -18,7 +18,7 @@ moving Flare off Cloudflare.
 | Forge coordinator (RepoCoordinator DO) | `ForgeRuntime`: `RepoCoordinatorCore` per repo, SQLite file each, persisted timer alarms, per-repo lock | done (F1) |
 | Forge live feed (ForgeFeed DO) | `NodeForgeFeed` over `ws`, ticketed upgrade | done (F1) |
 | Artifacts git namespace | `GitArtifacts`: bare repos (git CLI) + hash-only repo tokens; smart HTTP at `/git/<ns>/<repo>.git`, auth always required; pushes → `cf.artifacts.repo.pushed` on the run queue | done (F2) |
-| Workflows (forge push, trains) | — | F3 |
+| Workflows (forge push, trains) | `DurableWorkflows`: instances + per-step results in SQLite, retries/backoff/timeouts, durable `step.sleep` via the queue; same `runTrainWorkflow` / `runForgePushWorkflow` bodies | done (F3) |
 
 ```sh
 npm run server:build                      # → apps/server/dist/server.mjs + migrations/
