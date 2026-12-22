@@ -1188,22 +1188,6 @@ async function handleWebhook(request: Request, env: WorkerEnv, ctx: ExecutionCon
     const branch = branchFromRef(payload.ref) || payload.pull_request?.head?.ref || "";
     const tag = payload.ref?.startsWith("refs/tags/") ? payload.ref.slice("refs/tags/".length) : "";
 
-    // One run per commit (opt-in per repo): skip when a push/PR run of
-    // this exact commit already exists (see onerun.ts for the cases).
-    const covering = await oneRunSkip(env.DB, {
-      enabledRaw: await getSetting(env.DB, ONE_RUN_SETTING),
-      repo,
-      sha,
-      event,
-      branch,
-      defaultBranch: payload.repository?.default_branch,
-    });
-    if (covering) {
-      await audit(env.DB, "system", "webhook.one-run", `${repo}@${sha.slice(0, 12)} ${event} -> ${covering.event} run ${covering.id}`);
-      log("info", "webhook skipped: commit already has a run", { repo, sha, event, runId: covering.id });
-      return json({ skipped: "commit already has a run", runId: covering.id }, 200);
-    }
-
     const installationId = payload.installation?.id ?? null;
     const prNumber = event === "pull_request" ? (payload.pull_request?.number ?? null) : null;
     // Changed files feed `paths:` trigger filters and FLARE_CHANGED_FILES;
@@ -1238,6 +1222,24 @@ async function handleWebhook(request: Request, env: WorkerEnv, ctx: ExecutionCon
       log("warn", "run skipped: egress policy violation", { repo, jobs: violating });
       return json({ skipped: "egress-policy", jobs: violating }, 200);
     }
+    // One run per commit (opt-in per repo): skip when a push/PR run of
+    // this exact commit already exists and holds every job this event
+    // would run (job-set guard; see onerun.ts for the cases).
+    const covering = await oneRunSkip(env.DB, {
+      enabledRaw: await getSetting(env.DB, ONE_RUN_SETTING),
+      repo,
+      sha,
+      event,
+      branch,
+      defaultBranch: payload.repository?.default_branch,
+      jobNames: webhookJobs.map((j) => j.name),
+    });
+    if (covering) {
+      await audit(env.DB, "system", "webhook.one-run", `${repo}@${sha.slice(0, 12)} ${event} -> ${covering.event} run ${covering.id}`);
+      log("info", "webhook skipped: commit already has a run", { repo, sha, event, runId: covering.id });
+      return json({ skipped: "commit already has a run", runId: covering.id }, 200);
+    }
+
     const { runId, jobIds, queuedIds, blocked, reused } = await createRunAndFanOut(env, {
       repo,
       sha,
@@ -1263,6 +1265,7 @@ async function handleWebhook(request: Request, env: WorkerEnv, ctx: ExecutionCon
       event,
       branch,
       defaultBranch: payload.repository?.default_branch,
+      jobNames: webhookJobs.map((j) => j.name),
     });
     if (twin && twin.id !== runId) {
       // "skipped", not "cancelled": the commit summary (#57) counts skipped as done.

@@ -50,14 +50,27 @@ export async function existingCommitRun(db: Db, repo: string, sha: string): Prom
     .first<{ id: string; event: string }>();
 }
 
+// Job-set guard: a run only covers this webhook when it holds every job
+// this event would fan out. A pipeline whose push and pull_request job
+// sets differ (event filters, profiles, paths) keeps both runs.
+export async function runCoversJobs(db: Db, runId: string, jobNames: string[]): Promise<boolean> {
+  if (jobNames.length === 0) return true;
+  const rows = await db.prepare("SELECT DISTINCT name FROM jobs WHERE run_id = ?").bind(runId).all<{ name: string }>();
+  const have = new Set(rows.results.map((r) => r.name));
+  return jobNames.every((name) => have.has(name));
+}
+
 // Decide whether this webhook should skip because the commit already ran.
+// Pass `jobNames` (this event's expanded job names) to apply the job-set guard.
 export async function oneRunSkip(
   db: Db,
-  opts: { enabledRaw: string | null; repo: string; sha: string; event: string; branch: string; defaultBranch?: string },
+  opts: { enabledRaw: string | null; repo: string; sha: string; event: string; branch: string; defaultBranch?: string; jobNames?: string[] },
 ): Promise<{ id: string; event: string } | null> {
   if (opts.event !== "push" && opts.event !== "pull_request") return null;
   if (!oneRunEnabled(opts.enabledRaw, opts.repo)) return null;
   // Protected-branch pushes (merges to main, release branches) always run.
   if (opts.event === "push" && isProtectedRunBranch(opts.branch, opts.defaultBranch)) return null;
-  return await existingCommitRun(db, opts.repo, opts.sha);
+  const existing = await existingCommitRun(db, opts.repo, opts.sha);
+  if (!existing || !opts.jobNames) return existing;
+  return (await runCoversJobs(db, existing.id, opts.jobNames)) ? existing : null;
 }

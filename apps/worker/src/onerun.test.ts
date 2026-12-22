@@ -4,22 +4,27 @@ import type { Db } from "./db";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
 
-function sqliteDb(): { db: Db; addRun: (id: string, sha: string, event: string, status?: string) => void } {
+function sqliteDb(): { db: Db; addRun: (id: string, sha: string, event: string, status?: string, jobs?: string[]) => void } {
   const raw = new DatabaseSync(":memory:");
   raw.exec("CREATE TABLE runs (id TEXT PRIMARY KEY, repo TEXT, sha TEXT, event TEXT, status TEXT, created_at TEXT)");
+  raw.exec("CREATE TABLE jobs (run_id TEXT, name TEXT)");
   let t = 0;
   const db = {
     prepare(query: string) {
       return {
         bind(...values: unknown[]) {
           const params = values as (string | number | null)[];
-          return { first: async <T,>() => (raw.prepare(query).get(...params) as T | undefined) ?? null };
+          return {
+            first: async <T,>() => (raw.prepare(query).get(...params) as T | undefined) ?? null,
+            all: async <T,>() => ({ results: raw.prepare(query).all(...params) as T[] }),
+          };
         },
       };
     },
   } as unknown as Db;
-  const addRun = (id: string, sha: string, event: string, status = "queued") => {
+  const addRun = (id: string, sha: string, event: string, status = "queued", jobs: string[] = []) => {
     raw.prepare("INSERT INTO runs VALUES (?, 'o/r', ?, ?, ?, ?)").run(id, sha, event, status, `2026-12-22T00:00:0${t++}Z`);
+    for (const name of jobs) raw.prepare("INSERT INTO jobs VALUES (?, ?)").run(id, name);
   };
   return { db, addRun };
 }
@@ -100,5 +105,14 @@ describe("oneRunSkip: exactly one run per commit", () => {
     addRun("first", "k", "push");
     addRun("second", "k", "pull_request");
     expect((await oneRunSkip(db, { ...base, sha: "k", event: "pull_request", branch: "feat" }))?.id).toBe("first");
+  });
+
+  it("job-set guard: a run missing jobs this event needs does not cover it", async () => {
+    const { db, addRun } = sqliteDb();
+    addRun("p", "a", "push", "queued", ["unit", "lint"]);
+    const pr = { ...base, sha: "a", event: "pull_request", branch: "feat" };
+    expect(await oneRunSkip(db, { ...pr, jobNames: ["unit", "lint", "e2e"] })).toBeNull();
+    expect(await oneRunSkip(db, { ...pr, jobNames: ["unit", "lint"] })).toEqual({ id: "p", event: "push" });
+    expect(await oneRunSkip(db, { ...pr, jobNames: ["unit"] })).toEqual({ id: "p", event: "push" });
   });
 });
