@@ -36,6 +36,61 @@ function log(level: string, msg: string, extra?: Record<string, unknown>): void 
   console.log(JSON.stringify({ level, msg, ...extra }));
 }
 
+export type SummaryState = "pending" | "success" | "failure";
+
+// The commit-level `flare-actions` status must reflect EVERY job on the
+// commit, not the job that just finished: posting each job's own result
+// turned the summary green after the first pass while siblings were
+// still queued, so GitHub showed unfinished PRs as clean.
+//
+// Scope: the latest run per event on (repo, sha) — a push and a PR run
+// on one commit both count; an older run superseded by a newer one of
+// the same event does not. Job reruns reuse their row, so they are
+// covered. Rules: any failure/error/cancelled job → failure (cancelled
+// = lost or superseded work, never a pass); else anything queued,
+// running or blocked → pending; else success (skipped counts as done).
+export function summarizeCommitJobs(statuses: string[]): { state: SummaryState; description: string } {
+  const n = statuses.length;
+  const passed = statuses.filter((s) => s === "success" || s === "skipped").length;
+  const failed = statuses.filter((s) => s === "failure" || s === "error" || s === "cancelled").length;
+  const open = n - passed - failed;
+  if (n === 0) return { state: "pending", description: "Waiting for jobs" };
+  if (failed > 0) {
+    return { state: "failure", description: `${failed} of ${n} jobs failed${open > 0 ? `, ${open} still running` : ""}` };
+  }
+  if (open > 0) return { state: "pending", description: `${passed} of ${n} jobs passed, ${open} still running` };
+  return { state: "success", description: `All ${n} jobs passed` };
+}
+
+export async function commitSummary(db: Db, repo: string, sha: string): Promise<{ state: SummaryState; description: string }> {
+  const { results } = await db
+    .prepare(
+      `SELECT j.status AS status FROM jobs j
+       JOIN runs r ON r.id = j.run_id
+       WHERE r.repo = ? AND r.sha = ?
+         AND r.created_at = (
+           SELECT MAX(r2.created_at) FROM runs r2
+           WHERE r2.repo = r.repo AND r2.sha = r.sha AND r2.event = r.event
+         )`,
+    )
+    .bind(repo, sha)
+    .all<{ status: string }>();
+  return summarizeCommitJobs(results.map((r) => r.status));
+}
+
+// Post the commit summary computed from every job on the commit.
+export async function reportCommitSummary(
+  db: Db,
+  opts: { appId?: string; privateKey?: string; installationId: number | null; repo: string; sha: string },
+): Promise<void> {
+  try {
+    const summary = await commitSummary(db, opts.repo, opts.sha);
+    await reportGitHubStatus({ ...opts, state: summary.state, description: summary.description });
+  } catch (err) {
+    log("error", "github summary failed", { error: String(err) });
+  }
+}
+
 export async function reportGitHubStatus(opts: {
   appId?: string;
   privateKey?: string;
@@ -43,6 +98,7 @@ export async function reportGitHubStatus(opts: {
   repo: string;
   sha: string;
   state: "pending" | "success" | "failure" | "error";
+  description?: string;
 }): Promise<void> {
   try {
     if (!opts.installationId || !opts.appId || !opts.privateKey) {
@@ -55,7 +111,7 @@ export async function reportGitHubStatus(opts: {
       log("warn", "github installation token mint failed");
       return;
     }
-    const ok = await postCommitStatus(token, opts.repo, opts.sha, opts.state);
+    const ok = await postCommitStatus(token, opts.repo, opts.sha, opts.state, undefined, { description: opts.description });
     log("info", "github status posted", { ok, repo: opts.repo, sha: opts.sha, state: opts.state });
   } catch (err) {
     log("error", "github status failed", { error: String(err) });

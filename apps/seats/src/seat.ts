@@ -31,7 +31,7 @@ import {
 import {
   maybeRetryJob,
   promoteBlockedJobs,
-  reportGitHubStatus,
+  reportCommitSummary,
   triageAndStore,
   type QueueSender,
 } from "../../worker/src/finish";
@@ -1779,14 +1779,13 @@ export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOut
           if (mailed.sent > 0) await note(`[seat] notified ${mailed.sent} recipient(s)`);
         }
       }
-      const ghState = effectiveStatus === "success" ? "success" : "failure";
-      await reportGitHubStatus({
+      // Commit summary from every job on the commit (not this job alone).
+      await reportCommitSummary(deps.db, {
         appId: deps.appId,
         privateKey: deps.appKey,
         installationId: run.installation_id,
         repo: run.repo,
         sha: run.sha,
-        state: ghState,
       });
       // Per-job Check Run (rich PR output), mirroring the BYO path.
       await reportJobCheck(
