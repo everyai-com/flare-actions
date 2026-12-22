@@ -15,8 +15,10 @@ import {
   setJobStatus,
   setJobTriage,
   type Db,
+  type JobRow,
 } from "./db";
 import { getInstallationToken, mintAppJwt, postCommitStatus } from "./github";
+import { jobStatusContext, jobStatusDescription, jobStatusState } from "./checks";
 import { readJobSpec, readRetryPolicy } from "./pipeline";
 import { jobConditionSatisfied } from "../../../packages/runner-sdk/src/conditions";
 import { runTriage, type AiBinding, type TriageStep } from "./triage";
@@ -62,20 +64,78 @@ export function summarizeCommitJobs(statuses: string[]): { state: SummaryState; 
   return { state: "success", description: `All ${n} jobs passed` };
 }
 
-export async function commitSummary(db: Db, repo: string, sha: string): Promise<{ state: SummaryState; description: string }> {
+// One entry per job name on the commit: its latest real copy across every
+// run of the sha (run created_at, then job id). Real = not "skipped" —
+// skipped twins (one-run-per-commit race close, duplicate clean-up) never
+// count. A rerun or a newer run's failure therefore wins over an older
+// pass; "best result" could turn a commit green after a pass-then-fail.
+// A name with only skipped copies was skipped by its own condition, so it
+// counts as done (its status says Skipped).
+export interface CommitJobRow {
+  id: string;
+  name: string;
+  status: string;
+  run_created_at: string;
+}
+export function latestRealJobs<T extends CommitJobRow>(rows: T[]): T[] {
+  const ordered = [...rows].sort(
+    (a, b) => a.run_created_at.localeCompare(b.run_created_at) || a.id.localeCompare(b.id),
+  );
+  const byName = new Map<string, T>();
+  for (const row of ordered) {
+    const key = row.name || row.id;
+    const prev = byName.get(key);
+    if (row.status !== "skipped" || !prev || prev.status === "skipped") byName.set(key, row);
+  }
+  return [...byName.values()];
+}
+
+async function commitJobs(db: Db, repo: string, sha: string): Promise<(JobRow & { run_created_at: string })[]> {
   const { results } = await db
     .prepare(
-      `SELECT j.status AS status FROM jobs j
+      `SELECT j.*, r.created_at AS run_created_at FROM jobs j
        JOIN runs r ON r.id = j.run_id
-       WHERE r.repo = ? AND r.sha = ?
-         AND r.created_at = (
-           SELECT MAX(r2.created_at) FROM runs r2
-           WHERE r2.repo = r.repo AND r2.sha = r.sha AND r2.event = r.event
-         )`,
+       WHERE r.repo = ? AND r.sha = ?`,
     )
     .bind(repo, sha)
-    .all<{ status: string }>();
-  return summarizeCommitJobs(results.map((r) => r.status));
+    .all<JobRow & { run_created_at: string }>();
+  return latestRealJobs(results);
+}
+
+export async function commitSummary(db: Db, repo: string, sha: string): Promise<{ state: SummaryState; description: string }> {
+  return summarizeCommitJobs((await commitJobs(db, repo, sha)).map((r) => r.status));
+}
+
+const TERMINAL_JOB = new Set(["success", "failure", "error", "cancelled", "skipped"]);
+
+// Per-job statuses are posted once, best-effort; a refused post (GitHub
+// hiccup) used to leave a passed job with no `flare/<job>` line forever.
+// Once the summary settles, re-post any job context missing on GitHub.
+export async function repostMissingJobStatuses(
+  token: string,
+  repo: string,
+  sha: string,
+  jobs: JobRow[],
+  fetcher: typeof fetch = fetch,
+): Promise<string[]> {
+  const res = await fetcher(`https://api.github.com/repos/${repo}/commits/${sha}/status?per_page=100`, {
+    headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "flare-actions" },
+  });
+  if (!res.ok) return [];
+  const body = (await res.json().catch(() => null)) as { statuses?: { context?: unknown }[] } | null;
+  const have = new Set((body?.statuses ?? []).map((s) => (typeof s.context === "string" ? s.context : "")));
+  const reposted: string[] = [];
+  for (const job of jobs) {
+    if (!TERMINAL_JOB.has(job.status)) continue;
+    const context = jobStatusContext(job);
+    if (have.has(context)) continue;
+    const ok = await postCommitStatus(token, repo, sha, jobStatusState(job), undefined, {
+      context,
+      description: jobStatusDescription(job),
+    }).catch(() => false);
+    if (ok) reposted.push(context);
+  }
+  return reposted;
 }
 
 // Post the commit summary computed from every job on the commit.
@@ -84,8 +144,16 @@ export async function reportCommitSummary(
   opts: { appId?: string; privateKey?: string; installationId: number | null; repo: string; sha: string },
 ): Promise<void> {
   try {
-    const summary = await commitSummary(db, opts.repo, opts.sha);
+    const jobs = await commitJobs(db, opts.repo, opts.sha);
+    const summary = summarizeCommitJobs(jobs.map((r) => r.status));
     await reportGitHubStatus({ ...opts, state: summary.state, description: summary.description });
+    if (summary.state !== "pending" && opts.installationId && opts.appId && opts.privateKey) {
+      const token = await getInstallationToken(await mintAppJwt(opts.appId, opts.privateKey), opts.installationId);
+      if (token) {
+        const reposted = await repostMissingJobStatuses(token, opts.repo, opts.sha, jobs);
+        if (reposted.length > 0) log("warn", "re-posted missing job statuses", { repo: opts.repo, sha: opts.sha, reposted });
+      }
+    }
   } catch (err) {
     log("error", "github summary failed", { error: String(err) });
   }
