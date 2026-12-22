@@ -21,6 +21,10 @@
 // PUBLIC_URL, plus the usual Worker secrets (SECRETS_KEY required).
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { mkdtempSync } from "node:fs";
 import worker from "../../worker/src/index.ts";
 import type { WorkerEnv } from "../../worker/src/env.ts";
 import type { SeatQueue } from "../../worker/src/platform.ts";
@@ -30,12 +34,16 @@ import { DbQueue, acquireLease, ensureNodeTables } from "./queue.ts";
 import { smtpConfigFromEnv, smtpMailer } from "./mail.ts";
 import { SqliteAnalytics, ensureAnalyticsTable } from "./analytics.ts";
 import { SeatPool, seatPoolConfigFromEnv } from "./seats.ts";
+import { ForgeRuntime, UPGRADE_TICKET_HEADER } from "./forge.ts";
+import { WebSocketServer } from "ws";
 import { randomUUID } from "node:crypto";
 
 export interface ServerConfig {
   port: number;
   dbPath: string;
   blobDir: string;
+  // Forge coordinator object files (one SQLite file per repo).
+  forgeDir?: string;
   migrationsDir: string;
   publicUrl: string | undefined;
   secrets: Record<string, string | undefined>;
@@ -80,12 +88,14 @@ function nodeContext(tasks: BackgroundTasks): ExecutionContext {
 // Build the Worker env from Node adapters. The object literal is checked
 // against the subset of WorkerEnv the Node host provides; the rest of the
 // bindings are optional at runtime (the worker guards each one).
-export function buildEnv(cfg: ServerConfig, db: SqliteD1, runQueue: DbQueue, analytics: SqliteAnalytics, seatQueue: SeatQueue): WorkerEnv {
+export function buildEnv(cfg: ServerConfig, db: SqliteD1, runQueue: DbQueue, analytics: SqliteAnalytics, seatQueue: SeatQueue, forge: ForgeRuntime): WorkerEnv {
   const smtp = smtpConfigFromEnv(cfg.secrets);
   const env: Partial<WorkerEnv> & Record<string, unknown> = {
     DB: db,
     RUN_QUEUE: runQueue,
     SEAT_QUEUE: seatQueue,
+    COORDINATOR: forge.coordinatorNamespace(),
+    FORGE_FEED: forge.feedNamespace(),
     CACHE: new FsBlobStore(cfg.blobDir),
     ANALYTICS: analytics,
     ...(smtp ? { EMAIL: smtpMailer(smtp) } : {}),
@@ -167,7 +177,23 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
   // and BYO runners pick the jobs up from the claim path instead.
   const seatCfg = seatPoolConfigFromEnv(cfg.secrets);
   const seatQueue = seatCfg ? new DbQueue(db, "flare-actions-seats") : null;
-  const env = buildEnv(cfg, db, runQueue, analytics, seatQueue ?? { send: async () => undefined });
+  const tasks = new BackgroundTasks();
+  let envRef: WorkerEnv | null = null;
+  const forge = new ForgeRuntime(
+    cfg.forgeDir ?? (cfg.dbPath === ":memory:" ? mkdtempSync(join(tmpdir(), "flare-forge-")) : join(dirname(cfg.dbPath), "forge")),
+    () => {
+      if (!envRef) throw new Error("forge runtime used before env was built");
+      return envRef;
+    },
+    log,
+    (p) => tasks.waitUntil(p),
+  );
+  const env = buildEnv(cfg, db, runQueue, analytics, seatQueue ?? { send: async () => undefined }, forge);
+  envRef = env;
+  void forge.boot().then(
+    (armed) => armed && log("info", "forge alarms re-armed", { armed }),
+    (err: unknown) => log("error", "forge boot failed", { error: String(err) }),
+  );
   const pool = seatCfg && seatQueue ? new SeatPool(seatCfg, env, seatQueue, log) : null;
   if (seatCfg) log("info", "seats enabled", { image: seatCfg.image, slots: seatCfg.slots, runtime: seatCfg.runtime ?? "runc" });
   let seatTicking = false;
@@ -188,7 +214,6 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
       log("warn", "analytics prune failed", { error: String(err) });
     }
   }, 3_600_000);
-  const tasks = new BackgroundTasks();
   const ctx = nodeContext(tasks);
 
   const server = createServer((req, res) => {
@@ -205,6 +230,28 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "internal error" }));
     });
+  });
+  // WebSocket upgrades (forge live feed): the Worker authenticates and
+  // routes as usual; the feed answers a one-time ticket header, which
+  // is redeemed here against the raw socket. Anything else is refused.
+  const wss = new WebSocketServer({ noServer: true });
+  server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const refuse = (status: number): void => {
+      socket.end(`HTTP/1.1 ${status} ${status === 401 ? "Unauthorized" : "Bad Request"}\r\nConnection: close\r\n\r\n`);
+    };
+    worker
+      .fetch(toRequest(req, cfg.publicUrl), env, ctx)
+      .then((response) => {
+        const ticket = response.headers.get(UPGRADE_TICKET_HEADER);
+        if (!ticket) return refuse(response.status >= 400 ? response.status : 400);
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          if (!forge.redeemTicket(ticket, ws)) ws.close(1008, "upgrade ticket expired");
+        });
+      })
+      .catch((err: unknown) => {
+        log("error", "upgrade failed", { error: String(err) });
+        refuse(400);
+      });
   });
   server.listen(cfg.port);
 
@@ -260,6 +307,8 @@ export function startServer(cfg: ServerConfig): { close(): Promise<void>; port()
       await pool?.drain();
       await new Promise<void>((r) => server.close(() => r()));
       await tasks.drain();
+      forge.close();
+      wss.close();
       db.close();
     },
   };
