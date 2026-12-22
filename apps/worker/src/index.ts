@@ -109,6 +109,7 @@ import { DASHBOARD_HTML } from "./dashboard";
 import { apiDocsPage } from "./apidocs";
 import { OPENAPI_YAML } from "./openapi-spec";
 import { ensureSchema } from "./schema";
+import type { SqlDatabase } from "./platform";
 import {
   decryptSettingValue,
   encryptSecretValue,
@@ -1067,7 +1068,7 @@ async function wakeSeat(env: WorkerEnv, jobId: string): Promise<void> {
 // isolate writes the setting at most once per distinct origin.
 let recordedOrigin: string | null = null;
 
-async function recordPublicOrigin(db: D1Database, origin: string): Promise<void> {
+async function recordPublicOrigin(db: SqlDatabase, origin: string): Promise<void> {
   if (recordedOrigin === origin || !origin.startsWith("https://")) return;
   try {
     if ((await getSetting(db, PUBLIC_ORIGIN_KEY)) !== origin) await setSetting(db, PUBLIC_ORIGIN_KEY, origin);

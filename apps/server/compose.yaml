@@ -1,0 +1,19 @@
+# docker compose -f apps/server/compose.yaml up -d
+# Secrets come from /etc/flare/env (0600): SECRETS_KEY (required),
+# GITHUB_WEBHOOK_SECRET, GITHUB_APP_ID, GITHUB_PRIVATE_KEY, PUBLIC_URL, ...
+services:
+  flare:
+    build:
+      context: ../..
+      dockerfile: apps/server/Dockerfile
+    image: flare-server:local
+    restart: unless-stopped
+    env_file: /etc/flare/env
+    ports:
+      - "127.0.0.1:8787:8787" # Caddy terminates TLS in front
+    volumes:
+      - flare-data:/data
+    # node:22-slim runs as uid 1000; the volume must be writable by it.
+    user: "1000:1000"
+volumes:
+  flare-data:
