@@ -1,0 +1,18 @@
+# Litestream: continuous replication of the control-plane SQLite DB
+# (WAL shipping, ~1s lag) to the same R2 bucket the restic backups use
+# (deploy/vm/flare-backup.sh), under litestream/<host>/flare.db.
+# Credentials come from the same R2 token (AWS_ACCESS_KEY_ID /
+# AWS_SECRET_ACCESS_KEY in /etc/flare-runner/backup.env).
+dbs:
+  - path: /data/flare.db
+    replicas:
+      - type: s3
+        bucket: ${R2_BUCKET}
+        path: litestream/${FLARE_BACKUP_HOST}/flare.db
+        endpoint: https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+        region: auto
+        force-path-style: true
+        # Point-in-time restore window + a full snapshot daily.
+        retention: 168h
+        snapshot-interval: 24h
+        sync-interval: 1s

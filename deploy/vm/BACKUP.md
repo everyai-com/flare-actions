@@ -67,3 +67,39 @@ then unset it so the new VM backs up to its own path.
 
     sudo flare-backup verify 100   # full read-back
     journalctl -u flare-backup -n 50
+
+## Self-hosted control plane (apps/server)
+
+> Provenance: agent-drafted. Both paths were drilled on 2026-12-20 in a
+> sandbox: `flare-backup backup` → `restore` with restic 0.18.1 on a local
+> repo (git repos + a staged forge SQLite copy read back intact), and
+> Litestream 0.3.13 `replicate` → `restore` against a file replica (a row
+> written after replication started was present). The R2 paths have not
+> yet been run on the VM.
+
+| Data (`/var/lib/flare`) | Backed up by | RPO |
+|---|---|---|
+| `flare.db` (runs, jobs, tokens, settings, queues, workflows) | Litestream sidecar → `flare-actions-cache/litestream/<host>/flare.db` | ~1 s |
+| `git/` (forge Artifacts repos) | `flare-backup` (restic, nightly) | 24 h |
+| `forge/coordinator/*.sqlite` | `flare-backup`, copied with SQLite's online backup first (`sqlite3` must be installed) | 24 h |
+| `/etc/flare/env` (server secrets) | `flare-backup` (restic, encrypted) | 24 h |
+| `blobs/` (cache, artifacts, sources) | not backed up: regenerable, pruned at 90 days | — |
+
+The forge coordinator index also rebuilds itself from `flare.db` (hydrate),
+so its backup only shortens recovery.
+
+Both use the one R2 token in `/etc/flare-runner/backup.env`; Litestream
+reads it through `env_file` in `apps/server/compose.yaml`.
+
+### Restore drill (monthly)
+
+```sh
+docker compose -f apps/server/compose.yaml stop flare litestream
+sudo mv /var/lib/flare/flare.db /var/lib/flare/flare.db.bad
+docker compose -f apps/server/compose.yaml run --rm litestream \
+  restore -if-replica-exists /data/flare.db
+sudo flare-backup restore /tmp/flare-restore     # git/, forge copies, env
+sudo rsync -a /tmp/flare-restore/var/lib/flare/git/ /var/lib/flare/git/
+docker compose -f apps/server/compose.yaml up -d
+curl -fsS http://127.0.0.1:8787/healthz
+```

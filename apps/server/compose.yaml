@@ -12,8 +12,23 @@ services:
     ports:
       - "127.0.0.1:8787:8787" # Caddy terminates TLS in front
     volumes:
-      - flare-data:/data
-    # node:22-slim runs as uid 1000; the volume must be writable by it.
+      # Bind mount (not a named volume) so host backups see the files:
+      # flare-backup snapshots git/ and forge/ with restic.
+      - /var/lib/flare:/data
+    # node:22-slim runs as uid 1000; /var/lib/flare must be writable by it.
     user: "1000:1000"
-volumes:
-  flare-data:
+
+  # Continuous SQLite replication to R2 (see litestream.yml). Restore:
+  #   docker compose run --rm litestream restore -if-replica-exists /data/flare.db
+  litestream:
+    image: litestream/litestream:0.3.13
+    restart: unless-stopped
+    command: replicate
+    env_file: /etc/flare-runner/backup.env
+    environment:
+      R2_BUCKET: ${R2_BUCKET:-flare-actions-cache}
+      FLARE_BACKUP_HOST: ${FLARE_BACKUP_HOST:-flare-vm}
+    volumes:
+      - /var/lib/flare:/data
+      - ./litestream.yml:/etc/litestream.yml:ro
+    user: "1000:1000"
