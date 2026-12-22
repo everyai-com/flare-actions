@@ -73,6 +73,15 @@ class MemDb implements Db {
     if (norm.startsWith("SELECT value FROM app_settings WHERE key")) {
       return (this.settings.get(values[0] as string) as Row | undefined) ?? null;
     }
+    if (norm.startsWith("SELECT COUNT(*) AS n FROM jobs WHERE status = 'running'")) {
+      return { n: [...this.jobs.values()].filter((j) => j.status === "running").length } as Row;
+    }
+    if (norm.startsWith("SELECT id, priority FROM jobs")) {
+      const queued = [...this.jobs.values()]
+        .filter((j) => j.status === "queued" && j.id !== values[0])
+        .sort((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0) || String(a.created_at).localeCompare(String(b.created_at)));
+      return queued[0] ? ({ id: queued[0].id, priority: Number(queued[0].priority ?? 0) } as Row) : null;
+    }
     throw new Error(`unrouted first: ${norm}`);
   }
 
@@ -2156,5 +2165,18 @@ describe("seatInstanceFrom", () => {
   it("accepts the runtime's named sizes", () => {
     expect(seatInstanceFrom(" standard-4 ")).toBe("standard-4");
     expect(seatInstanceFrom("lite")).toBe("lite");
+  });
+
+  it("yields the last free seat to a higher-priority queued job", async () => {
+    const db = new MemDb();
+    seed(db, DEF());
+    db.jobs.set("urgent", { ...(db.jobs.get("j1") as Row), id: "urgent", priority: 10, status: "queued" });
+    db.jobs.set("busy", { ...(db.jobs.get("j1") as Row), id: "busy", status: "running" });
+    const sent: { jobId: string }[] = [];
+    const seatQueue = { send: async (m: { jobId: string }) => void sent.push(m) };
+    const out = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 2, seatQueue }, "j1");
+    expect(out).toEqual({ status: "skipped", jobId: "j1", detail: "yielded last seat to higher-priority job urgent" });
+    expect(db.jobs.get("j1")?.status).toBe("queued");
+    expect(sent.map((m) => m.jobId)).toEqual(["urgent", "j1"]);
   });
 });
