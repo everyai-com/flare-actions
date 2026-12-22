@@ -27,6 +27,7 @@ import {
   setSetting,
   countRunningJobs,
   topQueuedSeatJob,
+  outranks,
 } from "../../worker/src/db";
 import {
   maybeRetryJob,
@@ -499,26 +500,30 @@ export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOut
   const planCap = deps.hosted === true ? await cloudRunningCap(deps.db) : null;
   const seatCap = deps.maxRunning ?? SEAT_MAX_RUNNING;
   const maxRunning = planCap === null ? seatCap : Math.min(planCap, seatCap);
-  // Last free slot goes to the most urgent job: when the fleet is one
-  // short of its cap, a job that is not the top of the queue (priority,
-  // then age) defers and wakes the top job instead of racing for it.
+  // The contended seat goes to the job that has waited longest at the
+  // highest priority. When the fleet is one short of its cap (or full),
+  // a job outranked by the top of the queue (higher priority, or same
+  // priority and queued 10+ min earlier) wakes that job and re-wakes
+  // itself in 60s instead of racing for the slot; fresh pushes can no
+  // longer starve older jobs by winning every freed seat.
   if (maxRunning !== null && (await countRunningJobs(deps.db)) >= maxRunning - 1) {
     const top = await topQueuedSeatJob(deps.db, jobId);
-    if (top && top.priority > (job.priority ?? 0)) {
+    if (top && outranks(top, { priority: job.priority ?? 0, created_at: job.created_at })) {
       if (deps.seatQueue) {
         await deps.seatQueue.send({ jobId: top.id });
         await deps.seatQueue.send({ jobId }, { delaySeconds: 60 });
       }
-      return { status: "skipped", jobId, detail: `yielded last seat to higher-priority job ${top.id}` };
+      const why = top.priority > (job.priority ?? 0) ? "higher-priority" : "older";
+      return { status: "skipped", jobId, detail: `yielded last seat to ${why} job ${top.id}` };
     }
   }
   if (!(await claimJob(deps.db, jobId, maxRunning))) {
     // Seat cap or hosted plan saturated: leave the job queued and re-wake later
-    // (same 30-minute run-age horizon as capacity releases).
+    // (24h horizon: an old job must stay in the rotation, or it starves).
     const fresh = maxRunning !== null ? await getJob(deps.db, jobId) : null;
     if (fresh?.status === "queued") {
       const ageMs = Date.now() - Date.parse(run.created_at);
-      if (deps.seatQueue && Number.isFinite(ageMs) && ageMs < 30 * 60000) {
+      if (deps.seatQueue && Number.isFinite(ageMs) && ageMs < 24 * 3_600_000) {
         await deps.seatQueue.send({ jobId }, { delaySeconds: 60 });
         return { status: "skipped", jobId, detail: "seats saturated (re-wake in 60s)" };
       }
