@@ -1,0 +1,7 @@
+{
+  "name": "@flare/server",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted Flare control plane (Node). Adapters for the platform ports in apps/worker/src/platform.ts.",
+  "engines": { "node": ">=22.13" }
+}
