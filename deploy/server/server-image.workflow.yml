@@ -1,3 +1,5 @@
+# Install as .github/workflows/server-image.yml (agents cannot push
+# workflow files; a person copies this in).
 # Self-hosted server: build the image on every main push (tag = commit
 # sha, immutable), push it to GHCR, and optionally deploy it to the VM.
 # The deploy job runs only on manual dispatch and only when the VM

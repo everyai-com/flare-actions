@@ -8,7 +8,8 @@
 > `docker ps` were refused while a seat-shaped run succeeded. Not yet run
 > on the VM.
 
-Flow: `server-image` workflow builds `ghcr.io/<repo>/server:<sha>` on every
+Flow: the `server-image` workflow (`deploy/server/server-image.workflow.yml`;
+a person copies it to `.github/workflows/`) builds `ghcr.io/<repo>/server:<sha>` on every
 main push, smoke-tests `/healthz`, pushes it. Deploying is a manual dispatch
 (`deploy: true`) that SSHes to the VM and runs `flare-deploy <image>`.
 
@@ -42,5 +43,6 @@ unconfined profiles, other images, and everything else in the API
 3. GitHub repo secrets for the deploy job: `FLARE_VM_HOST`,
    `FLARE_VM_USER`, `FLARE_VM_SSH_KEY`, `FLARE_VM_KNOWN_HOSTS`, and a
    `production` environment (add required reviewers there).
-4. Caddy in front of `127.0.0.1:8787`; whether `/git` is exposed is a
-   deploy-time decision.
+4. Caddy in front of `127.0.0.1:8787`, including `/git` (forge git
+   smart HTTP): it is exposed publicly, and every request needs a login
+   (a forge token); there is no anonymous read.
