@@ -76,11 +76,11 @@ class MemDb implements Db {
     if (norm.startsWith("SELECT COUNT(*) AS n FROM jobs WHERE status = 'running'")) {
       return { n: [...this.jobs.values()].filter((j) => j.status === "running").length } as Row;
     }
-    if (norm.startsWith("SELECT id, priority FROM jobs")) {
+    if (norm.startsWith("SELECT id, priority, created_at FROM jobs")) {
       const queued = [...this.jobs.values()]
         .filter((j) => j.status === "queued" && j.id !== values[0])
         .sort((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0) || String(a.created_at).localeCompare(String(b.created_at)));
-      return queued[0] ? ({ id: queued[0].id, priority: Number(queued[0].priority ?? 0) } as Row) : null;
+      return queued[0] ? ({ id: queued[0].id, priority: Number(queued[0].priority ?? 0), created_at: queued[0].created_at } as Row) : null;
     }
     throw new Error(`unrouted first: ${norm}`);
   }
@@ -2178,5 +2178,48 @@ describe("seatInstanceFrom", () => {
     expect(out).toEqual({ status: "skipped", jobId: "j1", detail: "yielded last seat to higher-priority job urgent" });
     expect(db.jobs.get("j1")?.status).toBe("queued");
     expect(sent.map((m) => m.jobId)).toEqual(["urgent", "j1"]);
+  });
+
+  it("first come, first served: an older same-priority job takes the contended seat", async () => {
+    const db = new MemDb();
+    seed(db, DEF());
+    const base = db.jobs.get("j1") as Row;
+    db.jobs.set("j1", { ...base, created_at: "2026-12-22T14:00:00.000Z" });
+    db.jobs.set("old", { ...base, id: "old", status: "queued", created_at: "2026-12-22T10:00:00.000Z" });
+    db.jobs.set("busy", { ...base, id: "busy", status: "running" });
+    const sent: { jobId: string }[] = [];
+    const seatQueue = { send: async (m: { jobId: string }) => void sent.push(m) };
+    const out = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 2, seatQueue }, "j1");
+    expect(out).toEqual({ status: "skipped", jobId: "j1", detail: "yielded last seat to older job old" });
+    // The yielded job keeps its place: still queued, created_at untouched, re-woken.
+    expect(db.jobs.get("j1")?.status).toBe("queued");
+    expect(db.jobs.get("j1")?.created_at).toBe("2026-12-22T14:00:00.000Z");
+    expect(sent.map((m) => m.jobId)).toEqual(["old", "j1"]);
+    // The older job, woken next, does not yield back: it claims the seat.
+    const back = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 2, seatQueue }, "old");
+    expect(JSON.stringify(back)).not.toMatch(/yielded/);
+    expect(db.jobs.get("old")?.status).not.toBe("queued");
+  });
+
+  it("no ping-pong: within the grace window neither job yields", async () => {
+    const db = new MemDb();
+    seed(db, DEF());
+    const base = db.jobs.get("j1") as Row;
+    db.jobs.set("j1", { ...base, created_at: "2026-12-22T14:05:00.000Z" });
+    db.jobs.set("peer", { ...base, id: "peer", status: "queued", created_at: "2026-12-22T14:00:00.000Z" });
+    db.jobs.set("busy", { ...base, id: "busy", status: "running" });
+    const out = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 2 }, "j1");
+    expect(JSON.stringify(out)).not.toMatch(/yielded/);
+  });
+
+  it("never yields while seats are free, so no seat idles with jobs waiting", async () => {
+    const db = new MemDb();
+    seed(db, DEF());
+    const base = db.jobs.get("j1") as Row;
+    db.jobs.set("j1", { ...base, created_at: "2026-12-22T14:00:00.000Z" });
+    db.jobs.set("old", { ...base, id: "old", status: "queued", created_at: "2026-12-22T10:00:00.000Z" });
+    const out = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 10 }, "j1");
+    expect(JSON.stringify(out)).not.toMatch(/yielded/);
+    expect(db.jobs.get("j1")?.status).not.toBe("queued");
   });
 });

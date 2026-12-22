@@ -2423,14 +2423,34 @@ export async function findStrandedQueuedJobs(
 export async function topQueuedSeatJob(
   db: Db,
   exceptId: string,
-): Promise<{ id: string; priority: number } | null> {
+): Promise<{ id: string; priority: number; created_at: string } | null> {
   return await db
     .prepare(
-      `SELECT id, priority FROM jobs
+      `SELECT id, priority, created_at FROM jobs
        WHERE status = 'queued' AND id != ? AND labels IN ('', 'linux')
          AND definition NOT LIKE '%"container"%' AND definition NOT LIKE '%"services"%'
        ORDER BY priority DESC, created_at ASC LIMIT 1`,
     )
     .bind(exceptId)
-    .first<{ id: string; priority: number }>();
+    .first<{ id: string; priority: number; created_at: string }>();
+}
+
+// Fair seat order: first come, first served within a priority. A woken
+// job yields the contended seat when the top queued job outranks it:
+// higher priority, or the same priority and queued more than `graceMs`
+// earlier. The order (priority DESC, created_at ASC) is strict, so two
+// jobs can never keep yielding to each other: the one that yields is
+// never the better of the pair. Yielding leaves the job queued with its
+// created_at untouched, so it keeps its place.
+export const FAIR_YIELD_GRACE_MS = 10 * 60_000;
+export function outranks(
+  top: { priority: number; created_at: string },
+  job: { priority: number; created_at: string },
+  graceMs = FAIR_YIELD_GRACE_MS,
+): boolean {
+  if (top.priority !== job.priority) return top.priority > job.priority;
+  const t = Date.parse(top.created_at);
+  const j = Date.parse(job.created_at);
+  if (!Number.isFinite(t) || !Number.isFinite(j)) return false;
+  return j - t > graceMs;
 }
