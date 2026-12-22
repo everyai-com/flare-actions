@@ -905,27 +905,40 @@ export async function cancelGroupJobs(
 // Auto-supersede (opt-in): cancel still-active jobs of earlier runs on
 // the same branch when a new push lands — one run per branch head for
 // agent-heavy repos. Empty branch is a no-op (tag/source runs).
+// Branches whose every commit must keep its own full run (deploys pick
+// specific commits): the repo's default branch, main/master, release/*.
+export function isProtectedBranch(branch: string, defaultBranch?: string): boolean {
+  if (!branch) return true;
+  if (defaultBranch && branch === defaultBranch) return true;
+  return branch === "main" || branch === "master" || branch === "release" || branch.startsWith("release/");
+}
+
+// Auto-supersede: a new push to a branch cancels the still-WAITING
+// (queued/blocked) jobs of earlier runs on that branch for OTHER
+// commits. Never touches protected branches, never cancels running
+// jobs (they finish and report), and never cancels runs of the same
+// commit — so a PR's newest head always keeps its full run.
 export async function cancelSupersededBranchRuns(
   db: Db,
   repo: string,
   branch: string,
+  sha: string,
   excludeRunId: string,
-  analytics?: AnalyticsEngineDataset,
-  basin?: BasinSink,
-  cloud?: { hosted: boolean },
+  opts: { defaultBranch?: string; analytics?: AnalyticsEngineDataset; basin?: BasinSink; cloud?: { hosted: boolean } } = {},
 ): Promise<string[]> {
-  if (!branch) return [];
+  if (isProtectedBranch(branch, opts.defaultBranch)) return [];
   const res = await db
     .prepare(
       `SELECT j.* FROM jobs j JOIN runs r ON r.id = j.run_id
-       WHERE r.repo = ? AND r.branch = ? AND j.status IN ('queued', 'running', 'blocked') AND r.id != ?`,
+       WHERE r.repo = ? AND r.branch = ? AND r.sha != ? AND r.id != ?
+         AND j.status IN ('queued', 'blocked')`,
     )
-    .bind(repo, branch, excludeRunId)
+    .bind(repo, branch, sha, excludeRunId)
     .all<JobRow>();
   const cancelled: string[] = [];
   for (const job of res.results) {
     await setJobStatus(db, job.id, "cancelled");
-    await rollupRunStatus(db, job.run_id, analytics, basin, cloud);
+    await rollupRunStatus(db, job.run_id, opts.analytics, opts.basin, opts.cloud);
     cancelled.push(job.id);
   }
   return cancelled;
