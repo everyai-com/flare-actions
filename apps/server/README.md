@@ -7,9 +7,10 @@ moving Flare off Cloudflare.
 | Port | Node implementation | Status |
 |---|---|---|
 | DB | `SqliteD1` (node:sqlite, WAL; migrations applied at boot) | done |
-| Run queue | no-op sender (runners pull from the DB) | DB queue + DLQ in task 9 |
+| Run queue | `DbQueue` (`node_queue` + `node_queue_dlq`; batch 10, 3 retries) | done |
 | Blobs (cache/artifacts/sources) | `FsBlobStore` on disk (`FLARE_BLOB_DIR`) | done |
-| Cron | in-process minute tick → Worker `scheduled()` | single process only |
+| Cron | minute tick → Worker `scheduled()`, gated by a DB `cron` lease | multi-process safe |
+| Lock (`LockManager`) | `KeyedMutex`, in-process per-key | ready; forge DOs still deferred |
 | Email / AI / Analytics | unset (already degrade to skip) | task 11 |
 | Durable Objects / Workflows (forge) | stubbed, deferred | — |
 
