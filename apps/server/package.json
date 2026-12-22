@@ -3,5 +3,13 @@
   "private": true,
   "type": "module",
   "description": "Self-hosted Flare control plane (Node). Adapters for the platform ports in apps/worker/src/platform.ts.",
-  "engines": { "node": ">=22.13" }
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "nodemailer": "^7.0.13"
+  },
+  "devDependencies": {
+    "@types/nodemailer": "^8.0.2"
+  }
 }

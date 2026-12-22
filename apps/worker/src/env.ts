@@ -4,7 +4,7 @@
 // include them in the generated Env depending on whether `.dev.vars`
 // exists, so intersect as optional: this compiles in both cases. Run
 // `npm run types` to regenerate bindings after config changes.
-import type { BlobStore, RunQueue, SqlDatabase } from "./platform";
+import type { AnalyticsSink, BlobStore, Mailer, RunQueue, SqlDatabase } from "./platform";
 
 export interface WorkerSecrets {
   GITHUB_WEBHOOK_SECRET?: string;
@@ -47,7 +47,7 @@ export interface WorkerSecrets {
   // never couples — at deploy or runtime — to the seats worker.
 }
 
-// DB, RUN_QUEUE and CACHE are typed as platform ports (the D1 subset the code uses) so a
+// DB, RUN_QUEUE, CACHE, EMAIL and ANALYTICS are typed as platform ports (the D1 subset the code uses) so a
 // non-Cloudflare host can supply SQLite + its own queue; the CF bindings
 // are assignable (asserted in platform.test.ts).
-export type WorkerEnv = Omit<Env, "DB" | "RUN_QUEUE" | "CACHE"> & { DB: SqlDatabase; RUN_QUEUE: RunQueue } & WorkerSecrets;
+export type WorkerEnv = Omit<Env, "DB" | "RUN_QUEUE" | "CACHE" | "EMAIL" | "ANALYTICS"> & { DB: SqlDatabase; RUN_QUEUE: RunQueue; EMAIL?: Mailer; ANALYTICS?: AnalyticsSink } & WorkerSecrets;
