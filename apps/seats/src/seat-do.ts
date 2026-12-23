@@ -3,7 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { BrowserWorker } from "@cloudflare/puppeteer";
 import { DirectoryBackup, Files, S3Mount } from "@cloudflare/sandbox";
 import type { DirectoryBackupGatewayBinding, S3GatewayBinding } from "@cloudflare/sandbox";
-import { runSeatJob, seatInstanceFrom, type ContainerCtl, type ContainerInstanceSize, type ContainerStartOptions, type SeatDeps } from "./seat";
+import { releaseAfterCrash, runSeatJob, seatInstanceFrom, type ContainerCtl, type ContainerInstanceSize, type ContainerStartOptions, type SeatDeps } from "./seat";
 import {
   BoxError,
   createBox,
@@ -290,7 +290,8 @@ export class ContainerSeat extends DurableObject<SeatsEnv> {
       const outcome = await runSeatJob(await seatDeps(env, container, false, this.ctx), jobId);
       return Response.json({ ok: true, ...outcome });
     } catch (err) {
-      console.log(JSON.stringify({ msg: "seat crashed", jobId, error: String(err) }));
+      const released = await releaseAfterCrash(env.DB, jobId, container);
+      console.log(JSON.stringify({ msg: "seat crashed", jobId, released, error: String(err) }));
       return Response.json({ ok: false, jobId, error: String(err).slice(0, 300) }, { status: 500 });
     }
   }
@@ -380,7 +381,8 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
     } catch (err) {
       await this.ctx.storage.delete("activeJob").catch(() => undefined);
       await this.ctx.storage.deleteAlarm().catch(() => undefined);
-      console.log(JSON.stringify({ msg: "seat crashed", jobId, error: String(err) }));
+      const released = await releaseAfterCrash(env.DB, jobId, container);
+      console.log(JSON.stringify({ msg: "seat crashed", jobId, released, error: String(err) }));
       return Response.json({ ok: false, jobId, error: String(err).slice(0, 300) }, { status: 500 });
     }
   }
