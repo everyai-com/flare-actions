@@ -79,7 +79,7 @@ export default {
   // resolves with the outcome and acks after completion (natural
   // retry). Wakes fan out concurrently; the seat claim is idempotent,
   // so redeliveries are safe: only the first wake per job does work.
-  async queue(batch: MessageBatch<{ jobId: string; nudge?: boolean }>, env: SeatsEnv): Promise<void> {
+  async queue(batch: MessageBatch<{ jobId: string; nudge?: boolean; chain?: string }>, env: SeatsEnv): Promise<void> {
     await Promise.all(
       batch.messages.map(async (msg) => {
         try {
@@ -90,7 +90,7 @@ export default {
           }
           const v2 = env.SEATS_V2.get(env.SEATS_V2.idFromName(`job-${jobId}`));
           const v1 = env.SEATS.get(env.SEATS.idFromName(`job-${jobId}`));
-          const out = await deliverWake(jobId, v2, v1, undefined, msg.body?.nudge === true);
+          const out = await deliverWake(jobId, v2, v1, undefined, msg.body?.nudge === true, typeof msg.body?.chain === "string" ? msg.body.chain : undefined);
           if (out.action === "retry") {
             console.log(JSON.stringify({ level: "warn", msg: "seat wake failed; retrying", jobId, ...out }));
             msg.retry({ delaySeconds: 30 });

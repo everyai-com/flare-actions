@@ -1,4 +1,4 @@
-import { SEAT_UNCONFIGURED } from "./wake.ts";
+import { chainDecision, SEAT_UNCONFIGURED } from "./wake.ts";
 import { DurableObject } from "cloudflare:workers";
 import type { BrowserWorker } from "@cloudflare/puppeteer";
 import { DirectoryBackup, Files, S3Mount } from "@cloudflare/sandbox";
@@ -272,13 +272,24 @@ async function seatDeps(
 // answers inline deliberately: queue wakes ack after completion
 // (natural retry), and concurrent wakes for one job are settled by
 // the atomic claim.
+const CHAIN_KEY = "rewakeChain";
+async function decideChain(
+  storage: { get<T>(key: string): Promise<T | undefined>; put(key: string, value: unknown): Promise<void> },
+  body: { nudge?: unknown; chain?: unknown },
+): Promise<{ nudge: boolean; chain?: string }> {
+  const stored = await storage.get<string>(CHAIN_KEY).catch(() => undefined);
+  const d = chainDecision(stored, typeof body.chain === "string" ? body.chain : undefined, body.nudge === true);
+  if (d.token && d.token !== stored) await storage.put(CHAIN_KEY, d.token).catch(() => undefined);
+  return d.token ? { nudge: false, chain: d.token } : { nudge: true };
+}
+
 export class ContainerSeat extends DurableObject<SeatsEnv> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (request.method !== "POST" || url.pathname !== "/run") {
       return Response.json({ error: "not found" }, { status: 404 });
     }
-    const body = (await request.json().catch(() => ({}))) as { jobId?: unknown; nudge?: unknown };
+    const body = (await request.json().catch(() => ({}))) as { jobId?: unknown; nudge?: unknown; chain?: unknown };
     if (typeof body.jobId !== "string" || !body.jobId) {
       return Response.json({ error: "jobId required" }, { status: 400 });
     }
@@ -287,7 +298,10 @@ export class ContainerSeat extends DurableObject<SeatsEnv> {
     const jobId = body.jobId;
     const env = this.env;
     try {
-      const outcome = await runSeatJob(await seatDeps(env, container, false, this.ctx), jobId, { nudge: body.nudge === true });
+      const wake = await decideChain(this.ctx.storage, body);
+      const outcome = await runSeatJob(await seatDeps(env, container, false, this.ctx), jobId, wake);
+      // Claimed (or gone): the waiting chain is over; later re-wakes start fresh.
+      if (outcome.status !== "skipped") await this.ctx.storage.delete(CHAIN_KEY).catch(() => undefined);
       return Response.json({ ok: true, ...outcome });
     } catch (err) {
       console.log(JSON.stringify({ msg: "seat crashed", jobId, error: String(err) }));
@@ -351,7 +365,7 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
     if (request.method !== "POST" || url.pathname !== "/run") {
       return Response.json({ error: "not found" }, { status: 404 });
     }
-    const body = (await request.json().catch(() => ({}))) as { jobId?: unknown; nudge?: unknown };
+    const body = (await request.json().catch(() => ({}))) as { jobId?: unknown; nudge?: unknown; chain?: unknown };
     if (typeof body.jobId !== "string" || !body.jobId) {
       return Response.json({ error: "jobId required" }, { status: 400 });
     }
@@ -368,7 +382,10 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
     try {
       await this.ctx.storage.put("activeJob", jobId);
       await this.ctx.storage.setAlarm(Date.now() + SEAT_ALARM_MS).catch(() => undefined);
-      const outcome = await runSeatJob(await seatDeps(env, container, true, this.ctx), jobId, { nudge: body.nudge === true });
+      const wake = await decideChain(this.ctx.storage, body);
+      const outcome = await runSeatJob(await seatDeps(env, container, true, this.ctx), jobId, wake);
+      // Claimed (or gone): the waiting chain is over; later re-wakes start fresh.
+      if (outcome.status !== "skipped") await this.ctx.storage.delete(CHAIN_KEY).catch(() => undefined);
       if (outcome.status === "retained") {
         await this.ctx.storage.put("retainedJob", { jobId, until: outcome.retainedUntil });
         await this.ctx.storage.setAlarm(Date.parse(outcome.retainedUntil)).catch(() => undefined);

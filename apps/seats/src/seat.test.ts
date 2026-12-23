@@ -2205,6 +2205,10 @@ describe("seatInstanceFrom", () => {
     const plain = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 5, seatQueue }, "j1");
     expect(plain.status).toBe("skipped");
     expect(sent.map((m) => m.jobId)).toEqual(["j1"]);
+    // A chain wake re-sends its own token so the seat DO can drop duplicates.
+    sent.length = 0;
+    await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 5, seatQueue }, "j1", { chain: "tok" });
+    expect(sent).toEqual([{ jobId: "j1", chain: "tok" }]);
   });
 
   it("jitters the saturated re-wake between 5 and 10 minutes", () => {

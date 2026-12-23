@@ -1175,6 +1175,11 @@ export const CACHED_SETTING_KEYS: ReadonlySet<string> = new Set([
   "triage_model",
   "triage_web_search",
   "public_origin",
+  // Read by every seat wake via resolveAppCreds (~60k reads per 20 min in
+  // the Dec 2026 bursts). The private key is stored encrypted; the cache
+  // holds that ciphertext, and a Connect re-run reaches seats within 10s.
+  "github_app_id",
+  "github_private_key",
   "seat_wakes_off",
 ]);
 
