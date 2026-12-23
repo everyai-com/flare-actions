@@ -17,9 +17,11 @@ COPY egress.c /tmp/egress.c
 # steps work (setup-python images ship pip; exit 127 without it). Debian
 # marks the system Python externally managed (PEP 668); seats are
 # throwaway per-job containers, so let pip install into it like GHA does.
+# python-is-python3 adds the bare `python` command setup-python provides;
+# curl is on every GitHub-hosted image and workflow steps assume it.
 ENV PIP_BREAK_SYSTEM_PACKAGES=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
-  git python3 python3-pip python3-venv ca-certificates bash tar procps gcc libc6-dev fuse3 s3fs \
+  git python3 python3-pip python3-venv python-is-python3 curl ca-certificates bash tar procps gcc libc6-dev fuse3 s3fs \
   && mkdir -p /opt/flare \
   && gcc -O2 -Wall -Wextra -shared -fPIC -o /opt/flare/egress.so /tmp/egress.c -ldl \
   && rm /tmp/egress.c \

@@ -143,7 +143,29 @@ function convertUses(
   warnings.push(`${jobId}: dropped unsupported action ${uses}`);
 }
 
-function convertStep(step: unknown, acc: JobAcc, warnings: string[], jobId: string, workdir: string | null): void {
+export interface ConvertOptions {
+  // Decides step guards outside the bounded subset (github.event_name
+  // and friends) when the run's event is known; undefined = undecidable,
+  // which keeps the drop-with-warning behavior.
+  stepGuard?: (cond: unknown) => boolean | undefined;
+}
+
+// Step-level `working-directory`, with GitHub's fail-fast shell flags
+// (`bash -e`, `-eo pipefail` for an explicit bash): a failed `cd` or an
+// early command must not be hidden by a later one that passes.
+function inStepWorkdir(run: string, dir: string, shell: string | undefined): string {
+  const rel = dir.replace(/^\$\{\{\s*github\.workspace\s*\}\}\/?/, "") || ".";
+  return `set -e${shell === "bash" ? "o pipefail" : ""}\ncd ${JSON.stringify(rel)}\n${run}`;
+}
+
+function convertStep(
+  step: unknown,
+  acc: JobAcc,
+  warnings: string[],
+  jobId: string,
+  workdir: string | null,
+  opts: ConvertOptions,
+): void {
   if (!isRecord(step)) {
     warnings.push(`${jobId}: dropped a malformed step`);
     return;
@@ -153,8 +175,15 @@ function convertStep(step: unknown, acc: JobAcc, warnings: string[], jobId: stri
   let cond: string | undefined;
   if (step.if !== undefined) {
     const norm = normalizeStepCondition(step.if);
+    const decided = norm ? undefined : opts.stepGuard?.(step.if);
     if (norm) cond = norm;
-    else warnings.push(`${jobId}: dropped unsupported step condition \`${String(step.if)}\``);
+    else if (decided === false) {
+      warnings.push(`${jobId}: step skipped (condition \`${String(step.if)}\` is false for this event)`);
+      // Leave a visible no-op so the job keeps its steps (and its `needs`
+      // edges) even when every step is gated to another event.
+      if (typeof step.run === "string") acc.steps.push({ run: 'echo "step skipped: its if: is false for this event"' });
+      return;
+    } else if (decided === undefined) warnings.push(`${jobId}: dropped unsupported step condition \`${String(step.if)}\``);
   }
   const shell =
     typeof step.shell === "string" && /^(sh|bash)$/i.test(step.shell.trim()) ? step.shell.trim().toLowerCase() : undefined;
@@ -183,7 +212,9 @@ function convertStep(step: unknown, acc: JobAcc, warnings: string[], jobId: stri
   }
   if (typeof step.run === "string" && step.run.trim()) {
     let run = step.run.trim();
-    if (workdir) run = `(cd ${JSON.stringify(workdir)} &&\n${run}\n)`;
+    const stepDir = typeof step["working-directory"] === "string" ? step["working-directory"].trim() : "";
+    if (stepDir) run = inStepWorkdir(run, stepDir, shell);
+    else if (workdir) run = `(cd ${JSON.stringify(workdir)} &&\n${run}\n)`;
     const out: { run: string; id?: string; "continue-on-error"?: boolean; if?: string; "timeout-minutes"?: number; shell?: string } = { run };
     if (typeof step.id === "string" && isValidOutputName(step.id)) {
       out.id = step.id;
@@ -204,7 +235,7 @@ function convertStep(step: unknown, acc: JobAcc, warnings: string[], jobId: stri
   warnings.push(`${jobId}: dropped a step with neither run nor uses`);
 }
 
-export function convertActionsWorkflow(text: string): ImportResult {
+export function convertActionsWorkflow(text: string, opts: ConvertOptions = {}): ImportResult {
   if (!text.trim()) return { error: "empty workflow" };
   let doc: unknown;
   try {
@@ -248,7 +279,7 @@ export function convertActionsWorkflow(text: string): ImportResult {
       warnings.push(`${jobId}: custom default shell ignored (steps run under sh)`);
     }
     const steps = Array.isArray(jobDef.steps) ? jobDef.steps : [];
-    for (const step of steps) convertStep(step, acc, warnings, jobId, workdir);
+    for (const step of steps) convertStep(step, acc, warnings, jobId, workdir, opts);
     if (acc.steps.length === 0) {
       warnings.push(`${jobId}: dropped (no runnable steps left)`);
       continue;

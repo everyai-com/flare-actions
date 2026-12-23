@@ -1,3 +1,4 @@
+import { parse as parseYaml } from "yaml";
 import { describe, expect, it } from "vitest";
 import { convertActionsWorkflow, isImportSuccess, mapRunsOn, sanitizeCacheKey } from "./importActions";
 
@@ -203,6 +204,33 @@ describe("import helpers", () => {
     expect(res.yaml).toContain("shell: bash");
     expect(res.yaml).toContain("timeout-minutes: 5");
     expect(res.warnings.join("\n")).toContain("unsupported step shell");
+  });
+
+  it("honours step working-directory with GitHub's fail-fast flags", () => {
+    const res = convertActionsWorkflow(`
+jobs:
+  a:
+    defaults: { run: { working-directory: app } }
+    steps:
+      - run: make
+      - run: |
+          false
+          echo hidden
+        working-directory: site
+      - run: ls | cat
+        shell: bash
+        working-directory: \${{ github.workspace }}/my dir
+      - run: pwd
+        working-directory: \${{ github.workspace }}
+`);
+    if (!isImportSuccess(res)) throw new Error(res.error);
+    const steps = (parseYaml(res.yaml) as { jobs: { a: { steps: { run: string }[] } } }).jobs.a.steps.map((s) => s.run);
+    expect(steps).toEqual([
+      '(cd "app" &&\nmake\n)',
+      'set -e\ncd "site"\nfalse\necho hidden',
+      'set -eo pipefail\ncd "my dir"\nls | cat',
+      'set -e\ncd "."\npwd',
+    ]);
   });
 
   it("points scheduled workflows at the dashboard schedules", () => {
