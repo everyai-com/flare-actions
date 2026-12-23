@@ -8,6 +8,7 @@ import {
   renderArtifactsRemote,
   renderMirrorRemote,
   runSeatJob,
+  releaseAfterCrash,
   seatInstanceFrom,
   type SeatArtifactsNamespace,
   seatTokenAuthorized,
@@ -2221,5 +2222,24 @@ describe("seatInstanceFrom", () => {
     const out = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 10 }, "j1");
     expect(JSON.stringify(out)).not.toMatch(/yielded/);
     expect(db.jobs.get("j1")?.status).not.toBe("queued");
+  });
+});
+
+describe("releaseAfterCrash", () => {
+  it("puts a claimed job back in the queue and destroys the container", async () => {
+    const db = new MemDb();
+    seed(db, DEF());
+    db.jobs.set("j1", { ...(db.jobs.get("j1") as Row), status: "running" });
+    let destroyed = false;
+    expect(await releaseAfterCrash(db, "j1", { destroy: () => (destroyed = true) })).toBe(true);
+    expect(db.jobs.get("j1")?.status).toBe("queued");
+    expect(destroyed).toBe(true);
+  });
+  it("never touches a job that already finished", async () => {
+    const db = new MemDb();
+    seed(db, DEF());
+    db.jobs.set("j1", { ...(db.jobs.get("j1") as Row), status: "success" });
+    expect(await releaseAfterCrash(db, "j1")).toBe(false);
+    expect(db.jobs.get("j1")?.status).toBe("success");
   });
 });
