@@ -370,17 +370,24 @@ export function silentJobAction(job: { id: string; log: string }): "rerun" | "gi
 
 export async function recoverSilentJobs(
   db: Db,
-  opts: { staleMinutes?: number; limit?: number; newId?: () => string; now?: () => string } = {},
+  opts: { staleMinutes?: number; limit?: number; newId?: () => string; now?: () => string; onlyId?: string } = {},
 ): Promise<{ rerun: { oldId: string; newId: string; runId: string }[]; gaveUp: { jobId: string; runId: string }[] }> {
   const now = opts.now ?? (() => new Date().toISOString());
   const newId = opts.newId ?? (() => crypto.randomUUID());
   const cutoff = new Date(Date.parse(now()) - (opts.staleMinutes ?? 20) * 60000).toISOString();
-  const { results } = await db
-    .prepare(
-      "SELECT id, run_id, updated_at, substr(log, 1, 80) AS log FROM jobs WHERE status = 'running' AND updated_at < ? ORDER BY updated_at ASC LIMIT ?",
-    )
-    .bind(cutoff, opts.limit ?? 10)
-    .all<SilentJobRow>();
+  // onlyId: a seat that knows its executor is gone (seat-do alarm) recovers
+  // its own job at once instead of waiting out the staleness window.
+  const { results } = opts.onlyId
+    ? await db
+        .prepare("SELECT id, run_id, updated_at, substr(log, 1, 80) AS log FROM jobs WHERE id = ? AND status = 'running'")
+        .bind(opts.onlyId)
+        .all<SilentJobRow>()
+    : await db
+        .prepare(
+          "SELECT id, run_id, updated_at, substr(log, 1, 80) AS log FROM jobs WHERE status = 'running' AND updated_at < ? ORDER BY updated_at ASC LIMIT ?",
+        )
+        .bind(cutoff, opts.limit ?? 10)
+        .all<SilentJobRow>();
   const out: { rerun: { oldId: string; newId: string; runId: string }[]; gaveUp: { jobId: string; runId: string }[] } = { rerun: [], gaveUp: [] };
   for (const job of results) {
     const ts = now();

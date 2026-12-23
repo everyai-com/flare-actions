@@ -3,7 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { BrowserWorker } from "@cloudflare/puppeteer";
 import { DirectoryBackup, Files, S3Mount } from "@cloudflare/sandbox";
 import type { DirectoryBackupGatewayBinding, S3GatewayBinding } from "@cloudflare/sandbox";
-import { releaseAfterCrash, runSeatJob, seatInstanceFrom, type ContainerCtl, type ContainerInstanceSize, type ContainerStartOptions, type SeatDeps } from "./seat";
+import { checkSeatAlarm, releaseAfterCrash, runSeatJob, seatInstanceFrom, type ContainerCtl, type ContainerInstanceSize, type ContainerStartOptions, type SeatDeps, type StepSample } from "./seat";
 import {
   BoxError,
   createBox,
@@ -223,6 +223,7 @@ async function seatDeps(
       : {}),
     queue: env.RUN_QUEUE,
     seatQueue: env.SEAT_QUEUE,
+    ...(v2 ? { onSample: (ring: StepSample[]) => doCtx.storage.put("stepSamples", ring) } : {}),
     ai: undefined, // Workers AI removed
     analytics: env.ANALYTICS,
     basin: basinSink(env, doCtx),
@@ -325,6 +326,10 @@ export class ContainerSeat extends DurableObject<SeatsEnv> {
 // seats index routes new jobs here, and in-flight V1 jobs finish on
 // V1, so cutover and rollback are both one-line binding swaps.
 export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
+  // In-memory on purpose: runs in flight in THIS instance. Eviction
+  // resets it to 0, which is exactly how the alarm detects a lost run.
+  private liveRuns = 0;
+
   constructor(ctx: DurableObjectState, env: SeatsEnv) {
     super(ctx, env);
     // Timeouts do not survive restarts: if an instance outlived one,
@@ -364,9 +369,23 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
       await this.ctx.storage.setAlarm(Date.parse(retained.until)).catch(() => undefined);
       return;
     }
-    if ((await this.ctx.storage.get("activeJob")) && this.ctx.container) {
-      await this.ctx.container.setInactivityTimeout(SEAT_INACTIVITY_MS).catch(() => undefined);
-      await this.ctx.storage.setAlarm(Date.now() + SEAT_ALARM_MS).catch(() => undefined);
+    const activeJob = await this.ctx.storage.get<string>("activeJob");
+    const verdict = await checkSeatAlarm(
+      { db: this.env.DB, seatQueue: this.env.SEAT_QUEUE, container: this.ctx.container },
+      { activeJob, live: this.liveRuns > 0, samples: await this.ctx.storage.get<StepSample[]>("stepSamples").catch(() => undefined) },
+    ).catch(() => "alive" as const);
+    if (verdict === "alive") {
+      if (this.ctx.container) {
+        await this.ctx.container.setInactivityTimeout(SEAT_INACTIVITY_MS).catch(() => undefined);
+        await this.ctx.storage.setAlarm(Date.now() + SEAT_ALARM_MS).catch(() => undefined);
+      }
+      return;
+    }
+    if (verdict !== "idle") {
+      console.log(JSON.stringify({ level: "warn", msg: "seat lost its executor", jobId: activeJob, verdict }));
+      await this.ctx.storage.delete("activeJob").catch(() => undefined);
+      await this.ctx.storage.delete(CHAIN_KEY).catch(() => undefined);
+      await this.ctx.storage.deleteAlarm().catch(() => undefined);
     }
   }
 
@@ -389,8 +408,13 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
     }
     const jobId = body.jobId;
     const env = this.env;
+    // Counted, not a flag: two overlapping wakes for one job share this
+    // instance, and the first to return must not mark the other dead.
+    this.liveRuns += 1;
+    let retained = false;
     try {
       await this.ctx.storage.put("activeJob", jobId);
+      await this.ctx.storage.delete("stepSamples").catch(() => undefined);
       await this.ctx.storage.setAlarm(Date.now() + SEAT_ALARM_MS).catch(() => undefined);
       const wake = await decideChain(this.ctx.storage, body);
       const outcome = await runSeatJob(await seatDeps(env, container, true, this.ctx), jobId, wake);
@@ -401,14 +425,11 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
       if (outcome.status === "retained") {
         await this.ctx.storage.put("retainedJob", { jobId, until: outcome.retainedUntil });
         await this.ctx.storage.setAlarm(Date.parse(outcome.retainedUntil)).catch(() => undefined);
+        retained = true;
         return Response.json({ ok: true, ...outcome });
       }
-      await this.ctx.storage.delete("activeJob").catch(() => undefined);
-      await this.ctx.storage.deleteAlarm().catch(() => undefined);
       return Response.json({ ok: true, ...outcome });
     } catch (err) {
-      await this.ctx.storage.delete("activeJob").catch(() => undefined);
-      await this.ctx.storage.deleteAlarm().catch(() => undefined);
       await this.ctx.storage.delete(CHAIN_KEY).catch(() => undefined);
       const released = await releaseAfterCrash(env.DB, jobId, container);
       // Re-wake the released job: after the wake handoff (20s) the queue
@@ -419,6 +440,15 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
       }
       console.log(JSON.stringify({ msg: "seat crashed", jobId, released, error: String(err) }));
       return Response.json({ ok: false, jobId, error: String(err).slice(0, 300) }, { status: 500 });
+    } finally {
+      this.liveRuns -= 1;
+      // Only the last run in flight clears the job and its alarm: an
+      // overlapping wake (nudge, lost claim) returning first must not
+      // disarm the recovery alarm of the run still going.
+      if (this.liveRuns === 0 && !retained) {
+        await this.ctx.storage.delete("activeJob").catch(() => undefined);
+        await this.ctx.storage.deleteAlarm().catch(() => undefined);
+      }
     }
   }
 }

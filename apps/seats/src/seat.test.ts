@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SEAT_INSTANCE,
   egressHostForKey,
@@ -9,6 +9,9 @@ import {
   renderMirrorRemote,
   runSeatJob,
   releaseAfterCrash,
+  checkSeatAlarm,
+  SAMPLE_KEEP,
+  type StepSample,
   saturatedRewakeDelay,
   seatInstanceFrom,
   type SeatArtifactsNamespace,
@@ -401,6 +404,9 @@ class FakeContainer implements ContainerCtl {
     if (cmd[0] === "test" && cmd[1] === "-x") return { exitCode: this.shimPresent ? 0 : 1 };
     if (cmd[0] === "sh" && cmd[1] === "-c" && cmd[2]?.startsWith("grep -qa FLARE_EGRESS_ALLOW")) {
       return { exitCode: this.shimEnforcing ? 0 : 1 };
+    }
+    if (cmd[0] === "sh" && cmd[1] === "-c" && cmd[2]?.startsWith("cat /sys/fs/cgroup/memory.current")) {
+      return { exitCode: 0, stdout: bytes("2147483648\n125000000\n \u001b[32m✓\u001b[0m shared/insights/insights.test.ts (12 tests)") };
     }
     if (cmd[0] === "sh" && cmd[1] === "-c" && cmd[2]?.startsWith("cat /sys/fs/cgroup")) {
       return { exitCode: 0, stdout: bytes("123456") };
@@ -2293,5 +2299,133 @@ describe("releaseAfterCrash", () => {
     db.jobs.set("j1", { ...(db.jobs.get("j1") as Row), status: "success" });
     expect(await releaseAfterCrash(db, "j1")).toBe(false);
     expect(db.jobs.get("j1")?.status).toBe("success");
+  });
+});
+
+// Lost executor: model a Durable Object eviction mid-step the way the
+// runtime does it: the instance's in-memory timers and its in-flight run
+// vanish, the container and the stored activeJob stay. Today's alarm only
+// re-arms, so nothing reports; checkSeatAlarm recovers the job at once.
+describe("seat evicted mid-step", () => {
+  class HungStepContainer extends FakeContainer {
+    override exec(cmd: string[], opts?: ExecOptions): Promise<ExecHandle> {
+      if (cmd[0] === "sh" && cmd[1] === "-c" && cmd[2]?.startsWith("sh -s >") && String(opts?.stdin).includes("echo two")) {
+        this.calls.push({ cmd, opts });
+        return new Promise<ExecHandle>(() => undefined); // the step never returns
+      }
+      return super.exec(cmd, opts);
+    }
+  }
+
+  async function runUntilHung(): Promise<{ db: MemDb; container: HungStepContainer }> {
+    const db = new MemDb();
+    seed(db, DEF());
+    const container = new HungStepContainer();
+    const run = runSeatJob(deps(db, container, { timing: { startWaitMs: 5, startAttempts: 2, startPollMs: 1, stepMs: 60_000, blobMs: 100 } }), "j1");
+    void run.catch(() => undefined);
+    const hung = () => container.calls.some((c) => String(c.opts?.stdin).includes("echo two"));
+    for (let i = 0; i < 5000 && !hung(); i++) {
+      await new Promise<void>((r) => setImmediate(r)); // real I/O turn
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(hung()).toBe(true);
+    expect(db.jobs.get("j1")?.status).toBe("running");
+    return { db, container };
+  }
+
+  it("control: with the instance alive, the step limit fires and the job fails with a timeout", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const { db } = await runUntilHung();
+      for (let i = 0; i < 2000 && db.jobs.get("j1")?.status === "running"; i++) {
+        await new Promise<void>((r) => setImmediate(r));
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(db.jobs.get("j1")?.status).toBe("failure");
+      expect(String(db.jobs.get("j1")?.log ?? "")).toContain("step timed out");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("samples the hung step every minute into the DO ring, and the alarm writes them to the lost job's log", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const db = new MemDb();
+      seed(db, DEF());
+      const container = new HungStepContainer();
+      const rings: StepSample[][] = [];
+      const run = runSeatJob(
+        deps(db, container, {
+          timing: { startWaitMs: 5, startAttempts: 2, startPollMs: 1, stepMs: 30 * 60_000, blobMs: 100 },
+          onSample: async (ring) => void rings.push(ring),
+        }),
+        "j1",
+      );
+      void run.catch(() => undefined);
+      for (let i = 0; i < 400 && rings.length < 7; i++) {
+        await new Promise<void>((r) => setImmediate(r));
+        await vi.advanceTimersByTimeAsync(20_000);
+      }
+      const ring = rings.at(-1) ?? [];
+      expect(ring.length).toBe(SAMPLE_KEEP); // bounded ring, newest kept
+      expect(ring[0]).toMatchObject({ step: 1, memBytes: 2147483648, cpuSec: 125 });
+      expect(ring[0]?.last).toContain("shared/insights/insights.test.ts");
+      vi.clearAllTimers(); // eviction
+      const recover = async (_db: Db, opts?: { onlyId?: string }) => ({ rerun: [{ oldId: opts?.onlyId ?? "", newId: "rerun-x", runId: "r1" }], gaveUp: [] });
+      await checkSeatAlarm({ db }, { activeJob: "j1", live: false, samples: ring }, recover);
+      const log = String(db.jobs.get("j1")?.log ?? "");
+      expect(log).toContain("executor lost; last samples:");
+      expect(log).toContain("mem 2048MB cpu 125s");
+      expect(log).toContain("insights.test.ts");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("today: once the instance's timers are gone, the step limit never fires and the job stays silent", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const { db } = await runUntilHung();
+      vi.clearAllTimers(); // eviction: the step timer dies with the instance
+      for (let i = 0; i < 200; i++) {
+        await new Promise<void>((r) => setImmediate(r));
+        await vi.advanceTimersByTimeAsync(10_000); // 33 min total, far past the 60s step limit
+      }
+      expect(db.jobs.get("j1")?.status).toBe("running");
+      expect(String(db.jobs.get("j1")?.log ?? "")).not.toContain("timed out");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("new: the alarm sees a stored job with no live run, destroys the container and recovers the job", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const { db, container } = await runUntilHung();
+      vi.clearAllTimers();
+      const sent: { jobId: string }[] = [];
+      const recover = async (_db: Db, opts?: { onlyId?: string }) => {
+        const old = db.jobs.get(opts?.onlyId ?? "") as Row;
+        db.jobs.set("rerun-1", { ...old, id: "rerun-1", status: "queued" });
+        old.status = "skipped";
+        return { rerun: [{ oldId: old.id as string, newId: "rerun-1", runId: old.run_id as string }], gaveUp: [] };
+      };
+      const verdict = await checkSeatAlarm(
+        { db, container, seatQueue: { send: async (m) => void sent.push(m) } },
+        { activeJob: "j1", live: false },
+        recover,
+      );
+      expect(verdict).toBe("recovered");
+      expect(container.destroys).toBeGreaterThan(0);
+      expect(db.jobs.get("j1")?.status).toBe("skipped");
+      expect(db.jobs.get("rerun-1")?.status).toBe("queued");
+      expect(sent).toEqual([{ jobId: "rerun-1" }]);
+      // A live run in the same instance is left alone, and no stored job is idle.
+      expect(await checkSeatAlarm({ db }, { activeJob: "j1", live: true }, recover)).toBe("alive");
+      expect(await checkSeatAlarm({ db }, { activeJob: undefined, live: false }, recover)).toBe("idle");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
