@@ -10,6 +10,8 @@ import {
   runSeatJob,
   releaseAfterCrash,
   checkSeatAlarm,
+  SAMPLE_KEEP,
+  type StepSample,
   saturatedRewakeDelay,
   seatInstanceFrom,
   type SeatArtifactsNamespace,
@@ -402,6 +404,9 @@ class FakeContainer implements ContainerCtl {
     if (cmd[0] === "test" && cmd[1] === "-x") return { exitCode: this.shimPresent ? 0 : 1 };
     if (cmd[0] === "sh" && cmd[1] === "-c" && cmd[2]?.startsWith("grep -qa FLARE_EGRESS_ALLOW")) {
       return { exitCode: this.shimEnforcing ? 0 : 1 };
+    }
+    if (cmd[0] === "sh" && cmd[1] === "-c" && cmd[2]?.startsWith("cat /sys/fs/cgroup/memory.current")) {
+      return { exitCode: 0, stdout: bytes("2147483648\n125000000\n \u001b[32m✓\u001b[0m shared/insights/insights.test.ts (12 tests)") };
     }
     if (cmd[0] === "sh" && cmd[1] === "-c" && cmd[2]?.startsWith("cat /sys/fs/cgroup")) {
       return { exitCode: 0, stdout: bytes("123456") };
@@ -2338,6 +2343,41 @@ describe("seat evicted mid-step", () => {
       }
       expect(db.jobs.get("j1")?.status).toBe("failure");
       expect(String(db.jobs.get("j1")?.log ?? "")).toContain("step timed out");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("samples the hung step every minute into the DO ring, and the alarm writes them to the lost job's log", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const db = new MemDb();
+      seed(db, DEF());
+      const container = new HungStepContainer();
+      const rings: StepSample[][] = [];
+      const run = runSeatJob(
+        deps(db, container, {
+          timing: { startWaitMs: 5, startAttempts: 2, startPollMs: 1, stepMs: 30 * 60_000, blobMs: 100 },
+          onSample: async (ring) => void rings.push(ring),
+        }),
+        "j1",
+      );
+      void run.catch(() => undefined);
+      for (let i = 0; i < 400 && rings.length < 7; i++) {
+        await new Promise<void>((r) => setImmediate(r));
+        await vi.advanceTimersByTimeAsync(20_000);
+      }
+      const ring = rings.at(-1) ?? [];
+      expect(ring.length).toBe(SAMPLE_KEEP); // bounded ring, newest kept
+      expect(ring[0]).toMatchObject({ step: 1, memBytes: 2147483648, cpuSec: 125 });
+      expect(ring[0]?.last).toContain("shared/insights/insights.test.ts");
+      vi.clearAllTimers(); // eviction
+      const recover = async (_db: Db, opts?: { onlyId?: string }) => ({ rerun: [{ oldId: opts?.onlyId ?? "", newId: "rerun-x", runId: "r1" }], gaveUp: [] });
+      await checkSeatAlarm({ db }, { activeJob: "j1", live: false, samples: ring }, recover);
+      const log = String(db.jobs.get("j1")?.log ?? "");
+      expect(log).toContain("executor lost; last samples:");
+      expect(log).toContain("mem 2048MB cpu 125s");
+      expect(log).toContain("insights.test.ts");
     } finally {
       vi.useRealTimers();
     }

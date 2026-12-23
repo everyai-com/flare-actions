@@ -189,6 +189,42 @@ export interface SeatWakeSender {
   send(msg: { jobId: string; nudge?: boolean; chain?: string }, opts?: { delaySeconds?: number }): Promise<unknown>;
 }
 
+// Step samples (Dec 2026 hang forensics): while a step runs, the seat
+// samples the container's memory, CPU time and the step log's last line
+// (which names the test file running) every minute. The ring lives in
+// memory and, through onSample, in the seat DO's own storage, so it
+// survives an eviction. Nothing goes to D1 per sample: the last few are
+// written once, with the job's final log, or by the alarm on recovery.
+export interface StepSample {
+  at: string;
+  step: number;
+  memBytes: number;
+  cpuSec: number;
+  last: string;
+}
+export const SAMPLE_EVERY_MS = 60_000;
+export const SAMPLE_KEEP = 5;
+export const SAMPLE_CMD =
+  "cat /sys/fs/cgroup/memory.current 2>/dev/null || echo 0; " +
+  "(grep usage_usec /sys/fs/cgroup/cpu.stat 2>/dev/null || echo 'x 0') | cut -d' ' -f2; " +
+  "tail -c 300 /tmp/step.log 2>/dev/null | tr '\\n\\r' '  ' | tail -c 200";
+export function parseSample(out: string, step: number, at: string): StepSample {
+  const [mem = "0", cpu = "0", ...rest] = out.split("\n");
+  return {
+    at,
+    step,
+    memBytes: Number(mem.trim()) || 0,
+    cpuSec: Math.round((Number(cpu.trim()) || 0) / 1e6),
+    // eslint-disable-next-line no-control-regex
+    last: rest.join(" ").replace(/\x1b\[[0-9;]*m/g, "").trim().slice(-160),
+  };
+}
+export function formatSamples(samples: StepSample[]): string {
+  return samples
+    .map((s) => `[seat] sample ${s.at} step ${s.step + 1}: mem ${Math.round(s.memBytes / 1048576)}MB cpu ${s.cpuSec}s last "${s.last}"`)
+    .join("\n");
+}
+
 export interface SeatDeps {
   db: Db;
   cache: SeatBlobStore | undefined;
@@ -196,6 +232,8 @@ export interface SeatDeps {
   // Seats queue producer for capacity re-wakes; absent in unit contexts
   // that never release for capacity.
   seatQueue?: SeatWakeSender;
+  // Persists the step-sample ring outside the run (seat DO storage).
+  onSample?: (ring: StepSample[]) => Promise<void>;
   ai: AiBinding | undefined;
   appId?: string;
   appKey?: string;
@@ -504,7 +542,7 @@ export const BROWSER_CHECK_TIMEOUT_MS = 30000;
 export type SeatAlarmVerdict = "idle" | "alive" | "recovered" | "gave-up" | "gone";
 export async function checkSeatAlarm(
   deps: { db: Db; seatQueue?: SeatWakeSender; container?: { destroy(): unknown } },
-  state: { activeJob: string | undefined; live: boolean },
+  state: { activeJob: string | undefined; live: boolean; samples?: StepSample[] },
   recover: typeof recoverSilentJobs = recoverSilentJobs,
 ): Promise<SeatAlarmVerdict> {
   if (!state.activeJob) return "idle";
@@ -513,6 +551,11 @@ export async function checkSeatAlarm(
     deps.container?.destroy();
   } catch {
     // Already gone.
+  }
+  // One D1 write for the forensics: the last samples land on the lost
+  // job's log before it is superseded.
+  if (state.samples && state.samples.length > 0) {
+    await appendJobLog(deps.db, state.activeJob, `[seat] executor lost; last samples:\n${formatSamples(state.samples)}\n`).catch(() => undefined);
   }
   const out = await recover(deps.db, { onlyId: state.activeJob });
   for (const r of out.rerun) await deps.seatQueue?.send({ jobId: r.newId });
@@ -1401,6 +1444,31 @@ async function runSeatJobInner(deps: SeatDeps, jobId: string, nudge: boolean, ch
       stepEnv["FLARE_EGRESS_ALLOW"] = spec.egress.allow.join(",");
       logParts.push(`[seat] egress allowlist: ${spec.egress.allow.length} domains`);
     }
+    const samples: StepSample[] = [];
+    function startSampler(step: number): { stop(): void } {
+      let stopped = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const tick = (): void => {
+        timer = setTimeout(() => {
+          void (async () => {
+            if (stopped) return;
+            const r = await execBounded(["sh", "-c", SAMPLE_CMD], {}, 10_000).catch(() => null);
+            if (stopped || !r || r.timedOut) return tick();
+            samples.push(parseSample(decode(r.stdout), step, new Date().toISOString()));
+            if (samples.length > SAMPLE_KEEP) samples.splice(0, samples.length - SAMPLE_KEEP);
+            await deps.onSample?.([...samples]).catch(() => undefined);
+            tick();
+          })();
+        }, SAMPLE_EVERY_MS);
+      };
+      tick();
+      return {
+        stop() {
+          stopped = true;
+          if (timer !== undefined) clearTimeout(timer);
+        },
+      };
+    }
     let timedOutJob = false;
     let anyFailed = false;
     let jobFailed = false;
@@ -1441,11 +1509,13 @@ async function runSeatJobInner(deps: SeatDeps, jobId: string, nudge: boolean, ch
       const shell = step.shell ?? "sh";
       const stepTimeout = step.timeoutMinutes !== undefined ? step.timeoutMinutes * 60000 : timing.stepMs;
       const outFile = `/tmp/flare-output-${i}`;
+      const sampler = startSampler(i);
       const r = await execBounded(
         ["sh", "-c", `${shell} -s > /tmp/step.log 2>&1; printf 'EXIT:%d' $?`],
         { stdin: command, env: { ...stepEnv, FLARE_OUTPUT: outFile, GITHUB_OUTPUT: outFile }, cwd: WORKDIR },
         stepTimeout,
       );
+      sampler.stop();
       const durationMs = Date.now() - startedAt;
       const label = step.id ?? `step${i + 1}`;
       if (r.timedOut) {
@@ -1486,6 +1556,7 @@ async function runSeatJobInner(deps: SeatDeps, jobId: string, nudge: boolean, ch
         jobFailed = true;
       }
     }
+    if (samples.length > 0) logParts.push(formatSamples(samples.slice(-3)));
     // Job outputs resolve from collected step outputs (missing refs
     // stay absent — a typo must not publish an empty value).
     const resolvedOutputs = resolveJobOutputs(spec.outputs ?? {}, stepOutputs);

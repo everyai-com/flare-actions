@@ -3,7 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { BrowserWorker } from "@cloudflare/puppeteer";
 import { DirectoryBackup, Files, S3Mount } from "@cloudflare/sandbox";
 import type { DirectoryBackupGatewayBinding, S3GatewayBinding } from "@cloudflare/sandbox";
-import { checkSeatAlarm, releaseAfterCrash, runSeatJob, seatInstanceFrom, type ContainerCtl, type ContainerInstanceSize, type ContainerStartOptions, type SeatDeps } from "./seat";
+import { checkSeatAlarm, releaseAfterCrash, runSeatJob, seatInstanceFrom, type ContainerCtl, type ContainerInstanceSize, type ContainerStartOptions, type SeatDeps, type StepSample } from "./seat";
 import {
   BoxError,
   createBox,
@@ -223,6 +223,7 @@ async function seatDeps(
       : {}),
     queue: env.RUN_QUEUE,
     seatQueue: env.SEAT_QUEUE,
+    ...(v2 ? { onSample: (ring: StepSample[]) => doCtx.storage.put("stepSamples", ring) } : {}),
     ai: undefined, // Workers AI removed
     analytics: env.ANALYTICS,
     basin: basinSink(env, doCtx),
@@ -371,7 +372,7 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
     const activeJob = await this.ctx.storage.get<string>("activeJob");
     const verdict = await checkSeatAlarm(
       { db: this.env.DB, seatQueue: this.env.SEAT_QUEUE, container: this.ctx.container },
-      { activeJob, live: this.liveRuns > 0 },
+      { activeJob, live: this.liveRuns > 0, samples: await this.ctx.storage.get<StepSample[]>("stepSamples").catch(() => undefined) },
     ).catch(() => "alive" as const);
     if (verdict === "alive") {
       if (this.ctx.container) {
@@ -413,6 +414,7 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
     let retained = false;
     try {
       await this.ctx.storage.put("activeJob", jobId);
+      await this.ctx.storage.delete("stepSamples").catch(() => undefined);
       await this.ctx.storage.setAlarm(Date.now() + SEAT_ALARM_MS).catch(() => undefined);
       const wake = await decideChain(this.ctx.storage, body);
       const outcome = await runSeatJob(await seatDeps(env, container, true, this.ctx), jobId, wake);
