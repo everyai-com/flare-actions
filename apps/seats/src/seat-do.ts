@@ -410,6 +410,7 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
     // Counted, not a flag: two overlapping wakes for one job share this
     // instance, and the first to return must not mark the other dead.
     this.liveRuns += 1;
+    let retained = false;
     try {
       await this.ctx.storage.put("activeJob", jobId);
       await this.ctx.storage.setAlarm(Date.now() + SEAT_ALARM_MS).catch(() => undefined);
@@ -422,14 +423,11 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
       if (outcome.status === "retained") {
         await this.ctx.storage.put("retainedJob", { jobId, until: outcome.retainedUntil });
         await this.ctx.storage.setAlarm(Date.parse(outcome.retainedUntil)).catch(() => undefined);
+        retained = true;
         return Response.json({ ok: true, ...outcome });
       }
-      await this.ctx.storage.delete("activeJob").catch(() => undefined);
-      await this.ctx.storage.deleteAlarm().catch(() => undefined);
       return Response.json({ ok: true, ...outcome });
     } catch (err) {
-      await this.ctx.storage.delete("activeJob").catch(() => undefined);
-      await this.ctx.storage.deleteAlarm().catch(() => undefined);
       await this.ctx.storage.delete(CHAIN_KEY).catch(() => undefined);
       const released = await releaseAfterCrash(env.DB, jobId, container);
       // Re-wake the released job: after the wake handoff (20s) the queue
@@ -442,6 +440,13 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
       return Response.json({ ok: false, jobId, error: String(err).slice(0, 300) }, { status: 500 });
     } finally {
       this.liveRuns -= 1;
+      // Only the last run in flight clears the job and its alarm: an
+      // overlapping wake (nudge, lost claim) returning first must not
+      // disarm the recovery alarm of the run still going.
+      if (this.liveRuns === 0 && !retained) {
+        await this.ctx.storage.delete("activeJob").catch(() => undefined);
+        await this.ctx.storage.deleteAlarm().catch(() => undefined);
+      }
     }
   }
 }
