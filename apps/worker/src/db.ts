@@ -527,6 +527,17 @@ export function buildNeedsContext(
   return { needs: capped.needs, truncated: capped.truncated, warnings };
 }
 
+// A row replaced by a silent-job re-run (finish.ts recoverSilentJobs):
+// skipped, with its replacement's id in `result`. Needs contexts and
+// promotion read the replacement instead, so a dependent never sees
+// `skipped` for a job whose re-run succeeded.
+export function supersededResult(byId: string): string {
+  return JSON.stringify({ superseded_by: byId });
+}
+export function isSupersededJob(row: { status: string; result?: string | null }): boolean {
+  return row.status === "skipped" && (row.result ?? "").startsWith('{"superseded_by":');
+}
+
 // Claim/lane helper: read the run's jobs and build the consumer's
 // needs context. One query, shared by the BYO claim, seats, and tests.
 export async function readNeedsContext(
@@ -535,7 +546,7 @@ export async function readNeedsContext(
   bases: string[],
 ): Promise<{ needs: NeedsContext; truncated: boolean; warnings: string[] }> {
   if (bases.length === 0) return { needs: {}, truncated: false, warnings: [] };
-  const rows = await getJobsForRun(db, runId);
+  const rows = (await getJobsForRun(db, runId)).filter((r) => !isSupersededJob(r));
   return buildNeedsContext(
     rows.map((r) => ({ base: readJobSpec(r.definition, r.name).base, status: r.status, result: r.result ?? null })),
     bases,

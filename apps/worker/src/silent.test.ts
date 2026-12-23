@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { recoverSilentJobs, RERUN_MARKER, silentJobAction } from "./finish";
-import type { Db } from "./db";
+import { recoverSilentJobs, RERUN_ID_PREFIX, RERUN_MARKER, silentJobAction } from "./finish";
+import { buildNeedsContext, isSupersededJob, type Db } from "./db";
 
 const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
 
@@ -65,9 +65,33 @@ describe("recoverSilentJobs", () => {
     add("copy", "running", "2026-12-22T23:30:00.000Z", `${RERUN_MARKER}old (no progress)\n`);
     const out = await recoverSilentJobs(db, opts);
     expect(out.rerun).toHaveLength(0);
-    expect(out.gaveUp).toEqual(["copy"]);
+    expect(out.gaveUp).toEqual([{ jobId: "copy", runId: "r" }]);
     expect(get("copy")?.status).toBe("error");
-    expect(silentJobAction({ log: "[seat] claimed" })).toBe("rerun");
+    expect(silentJobAction({ id: "j", log: "[seat] claimed" })).toBe("rerun");
+  });
+
+  it("the cap survives an executor overwriting the copy's log", async () => {
+    const { db, add, get } = sqliteDb();
+    add("old", "running", "2026-12-22T23:30:00.000Z");
+    const first = await recoverSilentJobs(db, opts);
+    const copyId = first.rerun[0].newId;
+    expect(copyId.startsWith(RERUN_ID_PREFIX)).toBe(true);
+    // The seat claims it, overwrites the log on a progress report, then hangs.
+    await db.prepare("UPDATE jobs SET status = 'running', log = 'step 1 output', updated_at = ? WHERE id = ?").bind("2026-12-22T23:31:00.000Z", copyId).run();
+    const second = await recoverSilentJobs(db, opts);
+    expect(second.rerun).toHaveLength(0);
+    expect(second.gaveUp).toEqual([{ jobId: copyId, runId: "r" }]);
+    expect(get(copyId)?.status).toBe("error");
+  });
+
+  it("dependents read the re-run, not the superseded row", async () => {
+    const { db, add, get } = sqliteDb();
+    add("old", "running", "2026-12-22T23:30:00.000Z");
+    await recoverSilentJobs(db, opts);
+    const old = get("old") as { status: string; result: string };
+    expect(isSupersededJob(old)).toBe(true);
+    const rows = [old, { status: "success", result: "" }].filter((r) => !isSupersededJob(r));
+    expect(buildNeedsContext(rows.map((r) => ({ base: "unit", status: r.status, result: r.result })), ["unit"]).needs.unit?.result).toBe("success");
   });
 
   it("a result that lands meanwhile wins: no copy is left behind", async () => {

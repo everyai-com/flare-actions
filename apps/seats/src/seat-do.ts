@@ -291,6 +291,9 @@ export class ContainerSeat extends DurableObject<SeatsEnv> {
       return Response.json({ ok: true, ...outcome });
     } catch (err) {
       const released = await releaseAfterCrash(env.DB, jobId, container);
+      // Re-wake the released job: after the wake handoff (20s) the queue
+      // message is already acked, so nothing else would redeliver it.
+      if (released) await env.SEAT_QUEUE?.send({ jobId }, { delaySeconds: 60 }).catch(() => undefined);
       console.log(JSON.stringify({ msg: "seat crashed", jobId, released, error: String(err) }));
       return Response.json({ ok: false, jobId, error: String(err).slice(0, 300) }, { status: 500 });
     }
@@ -382,6 +385,9 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
       await this.ctx.storage.delete("activeJob").catch(() => undefined);
       await this.ctx.storage.deleteAlarm().catch(() => undefined);
       const released = await releaseAfterCrash(env.DB, jobId, container);
+      // Re-wake the released job: after the wake handoff (20s) the queue
+      // message is already acked, so nothing else would redeliver it.
+      if (released) await env.SEAT_QUEUE?.send({ jobId }, { delaySeconds: 60 }).catch(() => undefined);
       console.log(JSON.stringify({ msg: "seat crashed", jobId, released, error: String(err) }));
       return Response.json({ ok: false, jobId, error: String(err).slice(0, 300) }, { status: 500 });
     }

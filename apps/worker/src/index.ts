@@ -1048,6 +1048,23 @@ const STRANDED_AFTER_MS = 5 * 60_000;
 const STRANDED_MAX_AGE_MS = 24 * 3_600_000;
 const STRANDED_PER_TICK = 10;
 
+// Silent-job recovery (finish.ts recoverSilentJobs) plus its follow-ups:
+// wake the fresh copies, audit them, and promote dependents of jobs given
+// up on so they settle instead of sitting blocked.
+async function recoverSilent(env: WorkerEnv, ctx: { waitUntil: (promise: Promise<unknown>) => void }): Promise<void> {
+  const silent = await recoverSilentJobs(env.DB);
+  if (silent.rerun.length === 0 && silent.gaveUp.length === 0) return;
+  log("warn", "silent jobs recovered", { rerun: silent.rerun, gaveUp: silent.gaveUp });
+  for (const r of silent.rerun) {
+    await wakeSeat(env, r.newId);
+    await audit(env.DB, "system", "job.silent-rerun", `${r.oldId} -> ${r.newId}`);
+  }
+  for (const g of silent.gaveUp) {
+    const run = await getRun(env.DB, g.runId);
+    if (run) await promoteBlockedJobs(env.DB, env.RUN_QUEUE, run.repo, (job) => wakeSeat(env, job.jobId), env.ANALYTICS, basinSink(env, ctx), cloudMetering(env));
+  }
+}
+
 async function wakeSeat(env: WorkerEnv, jobId: string): Promise<void> {
   try {
     // Previews wake the staging seats (their SEAT_QUEUE producer points
@@ -1326,9 +1343,7 @@ async function handleWebhook(request: Request, env: WorkerEnv, ctx: ExecutionCon
           log("warn", "run prune failed", { error: String(err) });
         }
         try {
-          const silent = await recoverSilentJobs(env.DB);
-          for (const r of silent.rerun) await wakeSeat(env, r.newId);
-          if (silent.rerun.length > 0 || silent.gaveUp.length > 0) log("warn", "silent jobs recovered", { rerun: silent.rerun, gaveUp: silent.gaveUp });
+          await recoverSilent(env, ctx);
         } catch (err: unknown) {
           log("warn", "stale sweep failed", { error: String(err) });
         }
@@ -1447,9 +1462,7 @@ async function handleStatusCallback(
     ctx.waitUntil(
       (async () => {
         try {
-          const silent = await recoverSilentJobs(env.DB);
-          for (const r of silent.rerun) await wakeSeat(env, r.newId);
-          if (silent.rerun.length > 0 || silent.gaveUp.length > 0) log("warn", "silent jobs recovered", { rerun: silent.rerun, gaveUp: silent.gaveUp });
+          await recoverSilent(env, ctx);
         } catch (err: unknown) {
           log("warn", "stale sweep failed", { error: String(err) });
         }
@@ -5054,12 +5067,7 @@ export default {
       // traffic arrives; seats write D1 directly, so quiet hours left
       // hung jobs "running" for 30m+ (Dec 2026).
       try {
-        const silent = await recoverSilentJobs(env.DB);
-        for (const r of silent.rerun) await wakeSeat(env, r.newId);
-        if (silent.rerun.length > 0 || silent.gaveUp.length > 0) {
-          log("warn", "silent jobs recovered", { rerun: silent.rerun, gaveUp: silent.gaveUp });
-          for (const r of silent.rerun) await audit(env.DB, "system", "job.silent-rerun", `${r.oldId} -> ${r.newId}`);
-        }
+        await recoverSilent(env, ctx);
       } catch (err) {
         log("warn", "silent-job recovery failed", { error: String(err) });
       }
