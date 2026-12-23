@@ -54,11 +54,12 @@ workflow).
 | `concurrency` | kept, including `cancel-in-progress` |
 | `container:` / `services:` | kept (BYO runners with docker; managed seats route these to runners) |
 | `actions/checkout` | dropped — Flare checks out natively |
-| `actions/setup-node` / `setup-python` / `setup-go` / `setup-java` / `setup-ruby` | become a version-probe step (`node --version`, …); install the toolchain on your runner (warned) |
+| `actions/setup-node` / `setup-python` / `setup-go` / `setup-java` / `setup-ruby` | become a version-probe step (`node --version`, …); install the toolchain on your runner (warned). The seat image ships Node and Python 3 with `python`, `pip` and `venv`; the requested version is **not** installed, the image's own runs |
 | `actions/cache` | becomes the job's native cache (`with.path` + `with.key`; expression keys staticized) |
 | `actions/upload-artifact` | becomes the job's native artifact upload (`with.path`, `with.name`) |
 | `timeout-minutes`, `continue-on-error` | kept (step and job) |
 | `defaults.run.working-directory` | wrapped into `cd` subshells (warned) |
+| step `working-directory` | the step runs there under `set -e` (`-eo pipefail` for `shell: bash`), like Actions; overrides the job default |
 
 Everything else — any other `uses:`, `permissions`, job `outputs`,
 `strategy.fail-fast` / `max-parallel`, container options/volumes,
@@ -96,8 +97,10 @@ event, branch, and repo are already known. A guard that evaluates false
 `if: github.event_name == 'pull_request'` cannot leak a preview deploy
 into a push run — and a root `if: failure()` now skips at fan-out
 instead of queueing. Undecidable guards (anything else) keep the job
-and warn. Step-level conditions outside the subset still run with a
-warning — keep an eye on the log for those.
+and warn. Step-level `if:` gets the same evaluation
+for those four `github.*` comparisons: a false one is replaced by a
+visible "step skipped" line. Other step conditions outside the subset
+still run with a warning — keep an eye on the log for those.
 
 ## Merging and limits
 

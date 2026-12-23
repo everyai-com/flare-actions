@@ -306,7 +306,10 @@ export function translateWorkflow(
       }
     }
   }
-  const converted = convertActionsWorkflow(text);
+  const converted = convertActionsWorkflow(
+    text,
+    ctx ? { stepGuard: (cond) => evaluateCommonCondition(cond, ctx) } : {},
+  );
   if (!isImportSuccess(converted)) {
     return { name, jobs: null, warnings: [`${fallbackName}: skipped (${converted.error})`] };
   }

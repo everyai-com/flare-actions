@@ -211,6 +211,52 @@ jobs:
   });
 });
 
+describe("translateWorkflow step guards", () => {
+  const WF = `
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pip install llms-txt
+      - run: python check.py
+        working-directory: site
+      - run: python check.py --live
+        if: github.event_name != 'pull_request'
+        working-directory: site
+        env: { LIVE: "1" }
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with: { path: out }
+      - run: echo soup
+        if: runner.os == 'Linux'
+`;
+
+  it("skips a step whose guard is false for this event, visibly", () => {
+    const res = translateWorkflow(WF, "w.yml", { event: "pull_request", branch: "feat" });
+    const job = res.jobs?.[0];
+    expect(job?.steps.map((s) => s.run)).toEqual([
+      "pip install llms-txt",
+      'set -e\ncd "site"\npython check.py',
+      'echo "step skipped: its if: is false for this event"',
+      "echo soup",
+    ]);
+    expect(job?.env).toBeUndefined();
+    expect(job?.artifacts).toBeUndefined();
+    expect(res.warnings.join("\n")).toContain("is false for this event");
+    expect(res.warnings.join("\n")).toContain("dropped unsupported step condition `runner.os == 'Linux'`");
+  });
+
+  it("runs it for other events, and without an event keeps the old warning", () => {
+    const push = translateWorkflow(WF, "w.yml", { event: "push", branch: "main" });
+    expect(push.jobs?.[0].steps[2].run).toBe('set -e\ncd "site"\npython check.py --live');
+    expect(push.jobs?.[0].artifacts?.paths).toEqual(["out"]);
+    expect(push.warnings.join("\n")).not.toContain("github.event_name");
+    const local = translateWorkflow(WF, "w.yml");
+    expect(local.jobs?.[0].steps[2].run).toContain("--live");
+    expect(local.warnings.join("\n")).toContain("dropped unsupported step condition `github.event_name");
+  });
+});
+
 describe("mergeWorkflows", () => {
   const build = (name: string): { name: string; jobs: NonNullable<ReturnType<typeof translateWorkflow>["jobs"]> } => ({
     name,
