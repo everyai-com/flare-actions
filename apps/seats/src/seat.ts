@@ -185,7 +185,7 @@ export const DEFAULT_TIMING: SeatTiming = {
 };
 
 export interface SeatWakeSender {
-  send(msg: { jobId: string }, opts?: { delaySeconds?: number }): Promise<unknown>;
+  send(msg: { jobId: string; nudge?: boolean }, opts?: { delaySeconds?: number }): Promise<unknown>;
 }
 
 export interface SeatDeps {
@@ -505,19 +505,19 @@ export const HANDOFF_WAKES = 3;
 export async function handOffSeat(deps: SeatDeps, jobId: string): Promise<void> {
   if (!deps.seatQueue) return;
   try {
-    for (const id of await topQueuedSeatJobIds(deps.db, jobId, HANDOFF_WAKES)) await deps.seatQueue.send({ jobId: id });
+    for (const id of await topQueuedSeatJobIds(deps.db, jobId, HANDOFF_WAKES)) await deps.seatQueue.send({ jobId: id, nudge: true });
   } catch {
     // Best-effort: the cron wakes the oldest waiting jobs anyway.
   }
 }
 
-export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOutcome> {
-  const outcome = await runSeatJobInner(deps, jobId);
+export async function runSeatJob(deps: SeatDeps, jobId: string, opts: { nudge?: boolean } = {}): Promise<SeatOutcome> {
+  const outcome = await runSeatJobInner(deps, jobId, opts.nudge === true);
   if (outcome.status !== "skipped" && outcome.status !== "retained") await handOffSeat(deps, jobId);
   return outcome;
 }
 
-async function runSeatJobInner(deps: SeatDeps, jobId: string): Promise<SeatOutcome> {
+async function runSeatJobInner(deps: SeatDeps, jobId: string, nudge: boolean): Promise<SeatOutcome> {
   const timing = deps.timing ?? DEFAULT_TIMING;
   const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const job = await getJob(deps.db, jobId);
@@ -544,8 +544,8 @@ async function runSeatJobInner(deps: SeatDeps, jobId: string): Promise<SeatOutco
     const top = await topQueuedSeatJob(deps.db, jobId);
     if (top && outranks(top, { priority: job.priority ?? 0, created_at: job.created_at })) {
       if (deps.seatQueue) {
-        await deps.seatQueue.send({ jobId: top.id });
-        await deps.seatQueue.send({ jobId }, { delaySeconds: saturatedRewakeDelay() });
+        await deps.seatQueue.send({ jobId: top.id, nudge: true });
+        if (!nudge) await deps.seatQueue.send({ jobId }, { delaySeconds: saturatedRewakeDelay() });
       }
       const why = top.priority > (job.priority ?? 0) ? "higher-priority" : "older";
       return { status: "skipped", jobId, detail: `yielded last seat to ${why} job ${top.id}` };
@@ -557,6 +557,7 @@ async function runSeatJobInner(deps: SeatDeps, jobId: string): Promise<SeatOutco
     const fresh = maxRunning !== null ? await getJob(deps.db, jobId) : null;
     if (fresh?.status === "queued") {
       const ageMs = Date.now() - Date.parse(run.created_at);
+      if (nudge) return { status: "skipped", jobId, detail: "seats saturated (nudge, no re-wake)" };
       if (deps.seatQueue && Number.isFinite(ageMs) && ageMs < 24 * 3_600_000) {
         const delay = saturatedRewakeDelay();
         await deps.seatQueue.send({ jobId }, { delaySeconds: delay });

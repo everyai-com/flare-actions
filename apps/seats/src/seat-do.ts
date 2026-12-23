@@ -278,7 +278,7 @@ export class ContainerSeat extends DurableObject<SeatsEnv> {
     if (request.method !== "POST" || url.pathname !== "/run") {
       return Response.json({ error: "not found" }, { status: 404 });
     }
-    const body = (await request.json().catch(() => ({}))) as { jobId?: unknown };
+    const body = (await request.json().catch(() => ({}))) as { jobId?: unknown; nudge?: unknown };
     if (typeof body.jobId !== "string" || !body.jobId) {
       return Response.json({ error: "jobId required" }, { status: 400 });
     }
@@ -287,7 +287,7 @@ export class ContainerSeat extends DurableObject<SeatsEnv> {
     const jobId = body.jobId;
     const env = this.env;
     try {
-      const outcome = await runSeatJob(await seatDeps(env, container, false, this.ctx), jobId);
+      const outcome = await runSeatJob(await seatDeps(env, container, false, this.ctx), jobId, { nudge: body.nudge === true });
       return Response.json({ ok: true, ...outcome });
     } catch (err) {
       console.log(JSON.stringify({ msg: "seat crashed", jobId, error: String(err) }));
@@ -351,7 +351,7 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
     if (request.method !== "POST" || url.pathname !== "/run") {
       return Response.json({ error: "not found" }, { status: 404 });
     }
-    const body = (await request.json().catch(() => ({}))) as { jobId?: unknown };
+    const body = (await request.json().catch(() => ({}))) as { jobId?: unknown; nudge?: unknown };
     if (typeof body.jobId !== "string" || !body.jobId) {
       return Response.json({ error: "jobId required" }, { status: 400 });
     }
@@ -368,7 +368,7 @@ export class ContainerSeatV2 extends DurableObject<SeatsEnv> {
     try {
       await this.ctx.storage.put("activeJob", jobId);
       await this.ctx.storage.setAlarm(Date.now() + SEAT_ALARM_MS).catch(() => undefined);
-      const outcome = await runSeatJob(await seatDeps(env, container, true, this.ctx), jobId);
+      const outcome = await runSeatJob(await seatDeps(env, container, true, this.ctx), jobId, { nudge: body.nudge === true });
       if (outcome.status === "retained") {
         await this.ctx.storage.put("retainedJob", { jobId, until: outcome.retainedUntil });
         await this.ctx.storage.setAlarm(Date.parse(outcome.retainedUntil)).catch(() => undefined);

@@ -2188,6 +2188,23 @@ describe("seatInstanceFrom", () => {
     const out = await runSeatJob({ ...deps(db, new FakeContainer()), seatQueue }, "j1");
     expect(out.status).toBe("completed");
     expect(sent.map((m) => m.jobId)).toEqual(["high", "mid", "low-old"]);
+    expect(sent.every((m) => (m as { nudge?: boolean }).nudge === true)).toBe(true);
+  });
+
+  it("a nudge wake that finds seats saturated starts no re-wake chain", async () => {
+    const db = new MemDb();
+    seed(db, DEF());
+    const base = db.jobs.get("j1") as Row;
+    db.jobs.set("busy", { ...base, id: "busy", status: "running" });
+    db.failClaims = true; // the claim loses to the seat cap
+    const sent: { jobId: string }[] = [];
+    const seatQueue = { send: async (m: { jobId: string }) => void sent.push(m) };
+    const nudged = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 5, seatQueue }, "j1", { nudge: true });
+    expect(nudged.status).toBe("skipped");
+    expect(sent).toEqual([]);
+    const plain = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 5, seatQueue }, "j1");
+    expect(plain.status).toBe("skipped");
+    expect(sent.map((m) => m.jobId)).toEqual(["j1"]);
   });
 
   it("jitters the saturated re-wake between 5 and 10 minutes", () => {

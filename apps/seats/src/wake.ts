@@ -15,11 +15,14 @@ export const SEAT_UNCONFIGURED = "seat_unconfigured";
 // status 202 = handed off: the seat is still running the job.
 export type WakeOutcome = { action: "ack" | "retry"; via: "v2" | "v1"; status: number };
 
-function runRequest(jobId: string): Request {
+// nudge: a one-shot wake (seat handoff, cron) that never starts its own
+// re-wake chain when seats are saturated; the job's dispatch wake owns
+// the single chain. Keeps re-wakes from multiplying under load.
+function runRequest(jobId: string, nudge: boolean): Request {
   return new Request("https://seat/run", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jobId }),
+    body: JSON.stringify(nudge ? { jobId, nudge: true } : { jobId }),
   });
 }
 
@@ -30,11 +33,11 @@ async function unconfigured(res: Response): Promise<boolean> {
 }
 
 /** Run a job on V2, falling back to V1 when V2 has no image. Returns the response to relay. */
-export async function runOnSeat(jobId: string, v2: SeatStub, v1: SeatStub): Promise<{ res: Response; via: "v2" | "v1" }> {
-  const first = await v2.fetch(runRequest(jobId));
+export async function runOnSeat(jobId: string, v2: SeatStub, v1: SeatStub, nudge = false): Promise<{ res: Response; via: "v2" | "v1" }> {
+  const first = await v2.fetch(runRequest(jobId, nudge));
   if (!(await unconfigured(first))) return { res: first, via: "v2" };
   console.log(JSON.stringify({ level: "warn", msg: "seat v2 unconfigured; falling back to v1", jobId }));
-  return { res: await v1.fetch(runRequest(jobId)), via: "v1" };
+  return { res: await v1.fetch(runRequest(jobId, nudge)), via: "v1" };
 }
 
 // How long a queue wake waits for the seat's answer before handing the
@@ -51,12 +54,13 @@ export async function deliverWake(
   v2: SeatStub,
   v1: SeatStub,
   handoffMs: number = WAKE_HANDOFF_MS,
+  nudge = false,
 ): Promise<WakeOutcome> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const handedOff = new Promise<null>((resolve) => {
     timer = setTimeout(() => resolve(null), handoffMs);
   });
-  const answered = runOnSeat(jobId, v2, v1);
+  const answered = runOnSeat(jobId, v2, v1, nudge);
   // The seat may still settle after the hand-off; never leave that rejection unhandled.
   answered.catch(() => undefined);
   try {

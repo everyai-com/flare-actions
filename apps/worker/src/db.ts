@@ -1175,6 +1175,7 @@ export const CACHED_SETTING_KEYS: ReadonlySet<string> = new Set([
   "triage_model",
   "triage_web_search",
   "public_origin",
+  "seat_wakes_off",
 ]);
 
 export async function getSetting(db: Db, key: string): Promise<string | null> {
@@ -2449,6 +2450,8 @@ export async function findStrandedQueuedJobs(
     .prepare(
       `SELECT j.id AS id FROM jobs j
        WHERE j.status = 'queued' AND j.created_at < ? AND j.created_at > ?
+         AND j.labels IN ('', 'linux')
+         AND j.definition NOT LIKE '%"container"%' AND j.definition NOT LIKE '%"services"%'
          AND NOT EXISTS (
            SELECT 1 FROM audit_log a
            WHERE a.created_at > ? AND a.actor = 'seat-wake' AND a.target = j.id
