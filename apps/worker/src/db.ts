@@ -1166,12 +1166,62 @@ export async function revokeToken(db: Db, id: string): Promise<boolean> {
   return true;
 }
 
+// Isolate cache (not request state): app_settings rows for 10s, keyed
+// per Db binding so tests and separate databases never share entries.
+// Settings were ~62k D1 reads in 20 minutes during the Dec 2026 load
+// bursts; a write in this isolate updates the entry at once, other
+// isolates see it within the TTL.
+export const SETTING_CACHE_TTL_MS = 10_000;
+const settingCache = new WeakMap<object, Map<string, { value: string | null; at: number }>>();
+
+// Only fleet-tuning keys read on the claim/seat hot path are cached.
+// Auth, admin, invite and one-time-token keys always read through: a
+// stale value there would be a correctness or security bug.
+export const CACHED_SETTING_KEYS: ReadonlySet<string> = new Set([
+  "cloud_metering",
+  "cloud_entitlements",
+  "fair_share_per_repo",
+  "fair_share_per_agent",
+  "ai_gateway_id",
+  "triage_model",
+  "triage_web_search",
+  "public_origin",
+  // Read by every seat wake via resolveAppCreds (~60k reads per 20 min in
+  // the Dec 2026 bursts). The private key is stored encrypted; the cache
+  // holds that ciphertext, and a Connect re-run reaches seats within 10s.
+  "github_app_id",
+  "github_private_key",
+  "seat_wakes_off",
+]);
+
 export async function getSetting(db: Db, key: string): Promise<string | null> {
+  if (!CACHED_SETTING_KEYS.has(key)) {
+    const row = await db
+      .prepare("SELECT value FROM app_settings WHERE key = ?")
+      .bind(key)
+      .first<{ value: string }>();
+    return row?.value ?? null;
+  }
+  const now = Date.now();
+  let perDb = settingCache.get(db);
+  const hit = perDb?.get(key);
+  if (hit && now - hit.at < SETTING_CACHE_TTL_MS) return hit.value;
   const row = await db
     .prepare("SELECT value FROM app_settings WHERE key = ?")
     .bind(key)
     .first<{ value: string }>();
-  return row?.value ?? null;
+  const value = row?.value ?? null;
+  if (!perDb) {
+    perDb = new Map();
+    settingCache.set(db, perDb);
+  }
+  perDb.set(key, { value, at: now });
+  return value;
+}
+
+function cacheSetting(db: Db, key: string, value: string | null): void {
+  const perDb = settingCache.get(db);
+  if (perDb) perDb.set(key, { value, at: Date.now() });
 }
 
 export async function setSetting(db: Db, key: string, value: string): Promise<void> {
@@ -1181,6 +1231,7 @@ export async function setSetting(db: Db, key: string, value: string): Promise<vo
     )
     .bind(key, value, nowIso())
     .run();
+  cacheSetting(db, key, value);
 }
 
 export interface RepoSecretRow {
@@ -2415,11 +2466,13 @@ export async function findStrandedQueuedJobs(
     .prepare(
       `SELECT j.id AS id FROM jobs j
        WHERE j.status = 'queued' AND j.created_at < ? AND j.created_at > ?
+         AND j.labels IN ('', 'linux')
+         AND j.definition NOT LIKE '%"container"%' AND j.definition NOT LIKE '%"services"%'
          AND NOT EXISTS (
            SELECT 1 FROM audit_log a
            WHERE a.created_at > ? AND a.actor = 'seat-wake' AND a.target = j.id
          )
-       ORDER BY j.created_at ASC LIMIT ?`,
+       ORDER BY j.priority DESC, j.created_at ASC LIMIT ?`,
     )
     .bind(cutoff, floor, cutoff, opts.limit)
     .all<{ id: string }>();
@@ -2444,6 +2497,22 @@ export async function topQueuedSeatJob(
     )
     .bind(exceptId)
     .first<{ id: string; priority: number; created_at: string }>();
+}
+
+// The top `n` seat jobs, same order as topQueuedSeatJob. A finishing seat
+// wakes a few, not one: seats that free up at the same moment would all
+// pick the same top job and leave the other seats idle until the cron.
+export async function topQueuedSeatJobIds(db: Db, exceptId: string, n: number): Promise<string[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT id FROM jobs
+       WHERE status = 'queued' AND id != ? AND labels IN ('', 'linux')
+         AND definition NOT LIKE '%"container"%' AND definition NOT LIKE '%"services"%'
+       ORDER BY priority DESC, created_at ASC LIMIT ?`,
+    )
+    .bind(exceptId, n)
+    .all<{ id: string }>();
+  return results.map((r) => r.id);
 }
 
 // Fair seat order: first come, first served within a priority. A woken

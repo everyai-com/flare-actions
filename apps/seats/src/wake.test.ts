@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deliverWake, SEAT_UNCONFIGURED, type SeatStub } from "./wake.ts";
+import { chainDecision, deliverWake, SEAT_UNCONFIGURED, type SeatStub } from "./wake.ts";
 
 function stub(status: number, body: unknown = {}): SeatStub & { calls: number } {
   const s = {
@@ -43,5 +43,22 @@ describe("deliverWake", () => {
 
   it("still retries a seat that fails inside the window", async () => {
     expect((await deliverWake("j", stub(500), stub(200), 1000)).action).toBe("retry");
+  });
+});
+
+describe("chainDecision", () => {
+  const tok = () => "T";
+  it("first plain wake starts the one chain", () => {
+    expect(chainDecision(undefined, undefined, false, tok)).toEqual({ nudge: false, token: "T" });
+  });
+  it("the live chain's own wake keeps it", () => {
+    expect(chainDecision("A", "A", false, tok)).toEqual({ nudge: false, token: "A" });
+  });
+  it("duplicate chains (other token or legacy untokened) run as nudges and die out", () => {
+    expect(chainDecision("A", "B", false, tok)).toEqual({ nudge: true, token: null });
+    expect(chainDecision("A", undefined, false, tok)).toEqual({ nudge: true, token: null });
+  });
+  it("nudges never touch the chain", () => {
+    expect(chainDecision(undefined, undefined, true, tok)).toEqual({ nudge: true, token: null });
   });
 });
