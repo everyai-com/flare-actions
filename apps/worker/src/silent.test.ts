@@ -112,4 +112,13 @@ describe("recoverSilentJobs", () => {
     expect(get("racy")?.status).toBe("success");
     expect(raw.prepare("SELECT COUNT(*) AS n FROM jobs").get()).toEqual({ n: 1 });
   });
+
+  it("onlyId recovers that one job at once, whatever its last progress", async () => {
+    const { db, add, get } = sqliteDb();
+    add("fresh", "running", "2026-12-22T23:59:30.000Z");
+    add("other", "running", "2026-12-22T23:00:00.000Z");
+    const out = await recoverSilentJobs(db, { ...opts, onlyId: "fresh" });
+    expect(out.rerun.map((r) => r.oldId)).toEqual(["fresh"]);
+    expect(get("other")?.status).toBe("running");
+  });
 });

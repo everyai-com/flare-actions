@@ -33,6 +33,7 @@ import {
 import {
   maybeRetryJob,
   promoteBlockedJobs,
+  recoverSilentJobs,
   reportCommitSummary,
   triageAndStore,
   type QueueSender,
@@ -491,6 +492,35 @@ export const BROWSER_CHECK_TIMEOUT_MS = 30000;
 // so a recorded result wins) and drop the container. Best-effort: when
 // D1 is the thing failing this can fail too, and the cron's silent-job
 // recovery stays the backstop.
+// Lost executor (Dec 2026): a seat enforces step and job limits with
+// in-memory timers inside its Durable Object. When the object is evicted
+// mid-job (deploy, runtime restart), those timers and the run itself
+// vanish while the container keeps running and the alarm keeps it alive:
+// nothing ever reports, and the job sits "running" until a sweep notices.
+// The alarm survives eviction, so it checks: a stored active job with no
+// live run in this instance means the executor is gone. Destroy the
+// orphaned container and recover the job at once under a fresh id (one
+// re-run cap, finish.ts), instead of 20+ silent minutes.
+export type SeatAlarmVerdict = "idle" | "alive" | "recovered" | "gave-up" | "gone";
+export async function checkSeatAlarm(
+  deps: { db: Db; seatQueue?: SeatWakeSender; container?: { destroy(): unknown } },
+  state: { activeJob: string | undefined; live: boolean },
+  recover: typeof recoverSilentJobs = recoverSilentJobs,
+): Promise<SeatAlarmVerdict> {
+  if (!state.activeJob) return "idle";
+  if (state.live) return "alive";
+  try {
+    deps.container?.destroy();
+  } catch {
+    // Already gone.
+  }
+  const out = await recover(deps.db, { onlyId: state.activeJob });
+  for (const r of out.rerun) await deps.seatQueue?.send({ jobId: r.newId });
+  if (out.rerun.length > 0) return "recovered";
+  if (out.gaveUp.length > 0) return "gave-up";
+  return "gone";
+}
+
 export async function releaseAfterCrash(
   db: Db,
   jobId: string,
