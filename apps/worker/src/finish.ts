@@ -4,6 +4,8 @@ import {
   bumpJobAttempt,
   FAILED_STATUSES,
   getJobsForRun,
+  isSupersededJob,
+  supersededResult,
   getJobWithRun,
   getSetting,
   hasActiveGroupJob,
@@ -278,7 +280,7 @@ export async function promoteBlockedJobs(
     if (spec.needs.length > 0) {
       let siblings = runJobsCache.get(job.run_id);
       if (!siblings) {
-        const rows = await getJobsForRun(db, job.run_id);
+        const rows = (await getJobsForRun(db, job.run_id)).filter((r) => !isSupersededJob(r));
         siblings = rows.map((r) => ({ base: readJobSpec(r.definition, r.name).base, status: r.status, result: r.result ?? null }));
         runJobsCache.set(job.run_id, siblings);
       }
@@ -337,6 +339,88 @@ export async function requeueStaleJobs(
     requeued.push(job.id);
   }
   return requeued;
+}
+
+// Silent-job recovery (cron): a running job with no progress for
+// `staleMinutes` is replaced by a fresh copy under a NEW job id instead
+// of being reset in place. Seats key their container by job id, so a
+// reset would send the re-run to the same (possibly hung) container; a
+// fresh id gets a fresh seat, and the old execution's late result is
+// dropped because updateRunningJob only writes `running` rows. Every
+// write is conditional on the row still being `running` with the same
+// updated_at, so a result that lands meanwhile always wins. One re-run
+// per job: a copy that goes silent again is marked `error` instead of
+// looping. Cost: one indexed `status = 'running'` read (≤ seat cap rows)
+// plus 3-4 single-row writes per recovered job, at most `limit` a tick.
+export const RERUN_MARKER = "[flare] re-run of ";
+// The copy's id carries the cap: executors overwrite `log` on their
+// final report, so a log marker alone would vanish and re-runs repeat.
+export const RERUN_ID_PREFIX = "rerun-";
+
+export interface SilentJobRow {
+  id: string;
+  run_id: string;
+  updated_at: string;
+  log: string;
+}
+
+export function silentJobAction(job: { id: string; log: string }): "rerun" | "give-up" {
+  return job.id.startsWith(RERUN_ID_PREFIX) || job.log.startsWith(RERUN_MARKER) ? "give-up" : "rerun";
+}
+
+export async function recoverSilentJobs(
+  db: Db,
+  opts: { staleMinutes?: number; limit?: number; newId?: () => string; now?: () => string } = {},
+): Promise<{ rerun: { oldId: string; newId: string; runId: string }[]; gaveUp: { jobId: string; runId: string }[] }> {
+  const now = opts.now ?? (() => new Date().toISOString());
+  const newId = opts.newId ?? (() => crypto.randomUUID());
+  const cutoff = new Date(Date.parse(now()) - (opts.staleMinutes ?? 20) * 60000).toISOString();
+  const { results } = await db
+    .prepare(
+      "SELECT id, run_id, updated_at, substr(log, 1, 80) AS log FROM jobs WHERE status = 'running' AND updated_at < ? ORDER BY updated_at ASC LIMIT ?",
+    )
+    .bind(cutoff, opts.limit ?? 10)
+    .all<SilentJobRow>();
+  const out: { rerun: { oldId: string; newId: string; runId: string }[]; gaveUp: { jobId: string; runId: string }[] } = { rerun: [], gaveUp: [] };
+  for (const job of results) {
+    const ts = now();
+    if (silentJobAction(job) === "give-up") {
+      const res = (await db
+        .prepare(
+          "UPDATE jobs SET status = 'error', finished_at = ?, updated_at = ?, log = log || ? WHERE id = ? AND status = 'running' AND updated_at = ?",
+        )
+        .bind(ts, ts, `[flare] no progress for ${opts.staleMinutes ?? 20}m again after one re-run; marked error\n`, job.id, job.updated_at)
+        .run()) as { meta?: { changes?: number } };
+      if ((res?.meta?.changes ?? 0) > 0) {
+        await rollupRunStatus(db, job.run_id);
+        out.gaveUp.push({ jobId: job.id, runId: job.run_id });
+      }
+      continue;
+    }
+    const id = `${RERUN_ID_PREFIX}${newId()}`;
+    await db
+      .prepare(
+        `INSERT INTO jobs (id, run_id, status, log, created_at, updated_at, name, definition, result, triage, labels, priority, attempts, retained_until, prior_ms, billed_ms)
+         SELECT ?, run_id, 'queued', ?, created_at, ?, name, definition, '', '', labels, priority, attempts, retained_until, 0, 0
+         FROM jobs WHERE id = ? AND status = 'running' AND updated_at = ?`,
+      )
+      .bind(id, `${RERUN_MARKER}${job.id} (no progress for ${opts.staleMinutes ?? 20}m)\n`, ts, job.id, job.updated_at)
+      .run();
+    const res = (await db
+      .prepare(
+        "UPDATE jobs SET status = 'skipped', result = ?, finished_at = ?, updated_at = ?, log = log || ? WHERE id = ? AND status = 'running' AND updated_at = ?",
+      )
+      .bind(supersededResult(id), ts, ts, `[flare] no progress; superseded by re-run ${id}, a late result from this execution is ignored\n`, job.id, job.updated_at)
+      .run()) as { meta?: { changes?: number } };
+    if ((res?.meta?.changes ?? 0) === 0) {
+      // The job finished (or moved) meanwhile: its result wins, drop the copy.
+      await db.prepare("DELETE FROM jobs WHERE id = ? AND status = 'queued'").bind(id).run();
+      continue;
+    }
+    await rollupRunStatus(db, job.run_id);
+    out.rerun.push({ oldId: job.id, newId: id, runId: job.run_id });
+  }
+  return out;
 }
 
 // Per-job retry policy (`retry: N` in flare.yml): while attempts remain,

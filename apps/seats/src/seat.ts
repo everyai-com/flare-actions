@@ -483,6 +483,29 @@ export interface BrowserDriver {
 
 export const BROWSER_CHECK_TIMEOUT_MS = 30000;
 
+// A seat that crashes after claiming (D1 overload mid-job, Dec 2026)
+// used to leave its job `running` with no progress until a sweep found
+// it. Release it straight back to the queue (conditional on `running`,
+// so a recorded result wins) and drop the container. Best-effort: when
+// D1 is the thing failing this can fail too, and the cron's silent-job
+// recovery stays the backstop.
+export async function releaseAfterCrash(
+  db: Db,
+  jobId: string,
+  container?: { destroy(): unknown },
+): Promise<boolean> {
+  try {
+    container?.destroy();
+  } catch {
+    // Never started or already gone.
+  }
+  try {
+    return await releaseJob(db, jobId);
+  } catch {
+    return false;
+  }
+}
+
 export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOutcome> {
   const timing = deps.timing ?? DEFAULT_TIMING;
   const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));

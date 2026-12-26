@@ -173,7 +173,7 @@ import {
 } from "./pipeline";
 import { applyRepoEgressPolicy, EgressPolicyViolationError } from "./egress-policy";
 import { buildCompatJobs, fetchWorkflowFiles, type WorkflowEventContext } from "./actionsCompat";
-import { promoteBlockedJobs, maybeRetryJob, reportCommitSummary, reportGitHubStatus, requeueStaleJobs, triageAndStore } from "./finish";
+import { promoteBlockedJobs, maybeRetryJob, reportCommitSummary, reportGitHubStatus, recoverSilentJobs, triageAndStore } from "./finish";
 import {
   DEFAULT_NOTIFY_PREFS,
   notifyMessage,
@@ -1048,6 +1048,23 @@ const STRANDED_AFTER_MS = 5 * 60_000;
 const STRANDED_MAX_AGE_MS = 24 * 3_600_000;
 const STRANDED_PER_TICK = 10;
 
+// Silent-job recovery (finish.ts recoverSilentJobs) plus its follow-ups:
+// wake the fresh copies, audit them, and promote dependents of jobs given
+// up on so they settle instead of sitting blocked.
+async function recoverSilent(env: WorkerEnv, ctx: { waitUntil: (promise: Promise<unknown>) => void }): Promise<void> {
+  const silent = await recoverSilentJobs(env.DB);
+  if (silent.rerun.length === 0 && silent.gaveUp.length === 0) return;
+  log("warn", "silent jobs recovered", { rerun: silent.rerun, gaveUp: silent.gaveUp });
+  for (const r of silent.rerun) {
+    await wakeSeat(env, r.newId);
+    await audit(env.DB, "system", "job.silent-rerun", `${r.oldId} -> ${r.newId}`);
+  }
+  for (const g of silent.gaveUp) {
+    const run = await getRun(env.DB, g.runId);
+    if (run) await promoteBlockedJobs(env.DB, env.RUN_QUEUE, run.repo, (job) => wakeSeat(env, job.jobId), env.ANALYTICS, basinSink(env, ctx), cloudMetering(env));
+  }
+}
+
 async function wakeSeat(env: WorkerEnv, jobId: string): Promise<void> {
   try {
     // Previews wake the staging seats (their SEAT_QUEUE producer points
@@ -1326,10 +1343,7 @@ async function handleWebhook(request: Request, env: WorkerEnv, ctx: ExecutionCon
           log("warn", "run prune failed", { error: String(err) });
         }
         try {
-          const requeued = await requeueStaleJobs(env.DB, env.RUN_QUEUE, 20, (job) =>
-            wakeSeat(env, job.jobId),
-          );
-          if (requeued.length > 0) log("info", "requeued stale jobs", { requeued });
+          await recoverSilent(env, ctx);
         } catch (err: unknown) {
           log("warn", "stale sweep failed", { error: String(err) });
         }
@@ -1448,10 +1462,7 @@ async function handleStatusCallback(
     ctx.waitUntil(
       (async () => {
         try {
-          const requeued = await requeueStaleJobs(env.DB, env.RUN_QUEUE, 20, (job) =>
-            wakeSeat(env, job.jobId),
-          );
-          if (requeued.length > 0) log("info", "requeued stale jobs", { requeued });
+          await recoverSilent(env, ctx);
         } catch (err: unknown) {
           log("warn", "stale sweep failed", { error: String(err) });
         }
@@ -5050,6 +5061,15 @@ export default {
         await recoverMissedWebhookRuns(env, ctx);
       } catch (err) {
         log("warn", "lost-webhook recovery failed", { error: String(err) });
+      }
+      // Silent-job recovery: running jobs with no progress for 20m get a
+      // fresh-id re-run (once). Webhooks also sweep, but only when GitHub
+      // traffic arrives; seats write D1 directly, so quiet hours left
+      // hung jobs "running" for 30m+ (Dec 2026).
+      try {
+        await recoverSilent(env, ctx);
+      } catch (err) {
+        log("warn", "silent-job recovery failed", { error: String(err) });
       }
       // Hourly fleet check: usage anomalies + flaky auto-quarantine. One
       // gate row keeps it to at most once an hour regardless of ticks.
