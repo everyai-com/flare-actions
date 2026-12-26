@@ -55,7 +55,7 @@ export interface BlobStore {
 export type RunQueue = QueueSender;
 
 export interface SeatQueue {
-  send(msg: { jobId: string }, opts?: { delaySeconds?: number }): Promise<unknown>;
+  send(msg: { jobId: string; nudge?: boolean }, opts?: { delaySeconds?: number }): Promise<unknown>;
 }
 
 // --- Analytics (Analytics Engine today; local table next) -------------

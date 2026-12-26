@@ -27,6 +27,7 @@ import {
   setSetting,
   countRunningJobs,
   topQueuedSeatJob,
+  topQueuedSeatJobIds,
   outranks,
 } from "../../worker/src/db";
 import {
@@ -184,7 +185,7 @@ export const DEFAULT_TIMING: SeatTiming = {
 };
 
 export interface SeatWakeSender {
-  send(msg: { jobId: string }, opts?: { delaySeconds?: number }): Promise<unknown>;
+  send(msg: { jobId: string; nudge?: boolean; chain?: string }, opts?: { delaySeconds?: number }): Promise<unknown>;
 }
 
 export interface SeatDeps {
@@ -262,7 +263,8 @@ export interface SeatDeps {
 export type SeatOutcome =
   | { status: "completed"; jobId: string }
   | { status: "released"; jobId: string; detail: string }
-  | { status: "skipped"; jobId: string; detail: string }
+  // chained: this wake sent the job's own re-wake, so its chain lives on.
+  | { status: "skipped"; jobId: string; detail: string; chained?: true }
   | { status: "failed"; jobId: string; detail: string }
   | { status: "retained"; jobId: string; retainedUntil: string }
   | { status: "retrying"; jobId: string; detail: string };
@@ -483,7 +485,64 @@ export interface BrowserDriver {
 
 export const BROWSER_CHECK_TIMEOUT_MS = 30000;
 
-export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOutcome> {
+// A seat that crashes after claiming (D1 overload mid-job, Dec 2026)
+// used to leave its job `running` with no progress until a sweep found
+// it. Release it straight back to the queue (conditional on `running`,
+// so a recorded result wins) and drop the container. Best-effort: when
+// D1 is the thing failing this can fail too, and the cron's silent-job
+// recovery stays the backstop.
+export async function releaseAfterCrash(
+  db: Db,
+  jobId: string,
+  container?: { destroy(): unknown },
+): Promise<boolean> {
+  try {
+    container?.destroy();
+  } catch {
+    // Never started or already gone.
+  }
+  try {
+    return await releaseJob(db, jobId);
+  } catch {
+    return false;
+  }
+}
+
+// Re-wake delay for a job that could not get a seat: 5-10 minutes,
+// jittered so hundreds of waiting jobs never land on the same minute.
+// A freed seat is handed to the top queued job directly (handoff below)
+// and the cron wakes the oldest waiting jobs, so these re-wakes are only
+// a safety net. They used to fire every 60s for every waiting job, which
+// at ~150 queued jobs meant ~25 D1 queries a second in bursts and
+// "D1 DB is overloaded" (Dec 2026).
+export const SATURATED_REWAKE_MIN_S = 300;
+export const SATURATED_REWAKE_JITTER_S = 300;
+export function saturatedRewakeDelay(rand: () => number = Math.random): number {
+  return SATURATED_REWAKE_MIN_S + Math.floor(rand() * SATURATED_REWAKE_JITTER_S);
+}
+
+// Seat handoff: whenever this execution gave its seat back (finished,
+// failed, released or retried), wake the top queued seat job (priority,
+// then oldest) so the freed seat is taken within seconds. One indexed
+// read plus up to HANDOFF_WAKES queue sends per finished job.
+export const HANDOFF_WAKES = 3;
+export async function handOffSeat(deps: SeatDeps, jobId: string): Promise<void> {
+  if (!deps.seatQueue) return;
+  try {
+    for (const id of await topQueuedSeatJobIds(deps.db, jobId, HANDOFF_WAKES)) await deps.seatQueue.send({ jobId: id, nudge: true });
+  } catch {
+    // Best-effort: the cron wakes the oldest waiting jobs anyway.
+  }
+}
+
+export async function runSeatJob(deps: SeatDeps, jobId: string, opts: { nudge?: boolean; chain?: string } = {}): Promise<SeatOutcome> {
+  const outcome = await runSeatJobInner(deps, jobId, opts.nudge === true, opts.chain);
+  if (outcome.status !== "skipped" && outcome.status !== "retained") await handOffSeat(deps, jobId);
+  return outcome;
+}
+
+async function runSeatJobInner(deps: SeatDeps, jobId: string, nudge: boolean, chain?: string): Promise<SeatOutcome> {
+  const selfWake = chain ? { jobId, chain } : { jobId };
   const timing = deps.timing ?? DEFAULT_TIMING;
   const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)));
   const job = await getJob(deps.db, jobId);
@@ -510,11 +569,12 @@ export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOut
     const top = await topQueuedSeatJob(deps.db, jobId);
     if (top && outranks(top, { priority: job.priority ?? 0, created_at: job.created_at })) {
       if (deps.seatQueue) {
-        await deps.seatQueue.send({ jobId: top.id });
-        await deps.seatQueue.send({ jobId }, { delaySeconds: 60 });
+        await deps.seatQueue.send({ jobId: top.id, nudge: true });
+        if (!nudge) await deps.seatQueue.send(selfWake, { delaySeconds: saturatedRewakeDelay() });
       }
       const why = top.priority > (job.priority ?? 0) ? "higher-priority" : "older";
-      return { status: "skipped", jobId, detail: `yielded last seat to ${why} job ${top.id}` };
+      const detail = `yielded last seat to ${why} job ${top.id}`;
+      return deps.seatQueue && !nudge ? { status: "skipped", jobId, detail, chained: true } : { status: "skipped", jobId, detail };
     }
   }
   if (!(await claimJob(deps.db, jobId, maxRunning))) {
@@ -523,9 +583,11 @@ export async function runSeatJob(deps: SeatDeps, jobId: string): Promise<SeatOut
     const fresh = maxRunning !== null ? await getJob(deps.db, jobId) : null;
     if (fresh?.status === "queued") {
       const ageMs = Date.now() - Date.parse(run.created_at);
+      if (nudge) return { status: "skipped", jobId, detail: "seats saturated (nudge, no re-wake)" };
       if (deps.seatQueue && Number.isFinite(ageMs) && ageMs < 24 * 3_600_000) {
-        await deps.seatQueue.send({ jobId }, { delaySeconds: 60 });
-        return { status: "skipped", jobId, detail: "seats saturated (re-wake in 60s)" };
+        const delay = saturatedRewakeDelay();
+        await deps.seatQueue.send(selfWake, { delaySeconds: delay });
+        return { status: "skipped", jobId, detail: `seats saturated (re-wake in ${delay}s)`, chained: true };
       }
       return { status: "skipped", jobId, detail: "seats saturated" };
     }
