@@ -8,6 +8,7 @@ import {
   renderArtifactsRemote,
   renderMirrorRemote,
   runSeatJob,
+  saturatedRewakeDelay,
   seatInstanceFrom,
   type SeatArtifactsNamespace,
   seatTokenAuthorized,
@@ -88,6 +89,13 @@ class MemDb implements Db {
   private routeAll(norm: string, values: unknown[]): Row[] {
     if (norm.startsWith("SELECT * FROM jobs WHERE run_id")) {
       return [...this.jobs.values()].filter((j) => j.run_id === values[0]);
+    }
+    if (norm.startsWith("SELECT id FROM jobs WHERE status = 'queued' AND id != ?")) {
+      return [...this.jobs.values()]
+        .filter((j) => j.status === "queued" && j.id !== values[0])
+        .sort((a, b) => Number(b.priority ?? 0) - Number(a.priority ?? 0) || String(a.created_at).localeCompare(String(b.created_at)))
+        .slice(0, values[1] as number)
+        .map((j) => ({ id: j.id }) as Row);
     }
     if (norm.startsWith("SELECT DISTINCT t.suite AS suite")) return this.recentFailures;
     if (norm.startsWith("SELECT * FROM monitors ORDER BY")) return this.monitors;
@@ -2165,6 +2173,47 @@ describe("seatInstanceFrom", () => {
   it("accepts the runtime's named sizes", () => {
     expect(seatInstanceFrom(" standard-4 ")).toBe("standard-4");
     expect(seatInstanceFrom("lite")).toBe("lite");
+  });
+
+  it("hands a freed seat to the top queued jobs when a job finishes", async () => {
+    const db = new MemDb();
+    seed(db, DEF());
+    const base = db.jobs.get("j1") as Row;
+    db.jobs.set("low-old", { ...base, id: "low-old", status: "queued", priority: 0, created_at: "2026-12-22T01:00:00.000Z" });
+    db.jobs.set("low-new", { ...base, id: "low-new", status: "queued", priority: 0, created_at: "2026-12-22T09:00:00.000Z" });
+    db.jobs.set("high", { ...base, id: "high", status: "queued", priority: 9, created_at: "2026-12-22T12:00:00.000Z" });
+    db.jobs.set("mid", { ...base, id: "mid", status: "queued", priority: 5, created_at: "2026-12-22T11:00:00.000Z" });
+    const sent: { jobId: string }[] = [];
+    const seatQueue = { send: async (m: { jobId: string }) => void sent.push(m) };
+    const out = await runSeatJob({ ...deps(db, new FakeContainer()), seatQueue }, "j1");
+    expect(out.status).toBe("completed");
+    expect(sent.map((m) => m.jobId)).toEqual(["high", "mid", "low-old"]);
+    expect(sent.every((m) => (m as { nudge?: boolean }).nudge === true)).toBe(true);
+  });
+
+  it("a nudge wake that finds seats saturated starts no re-wake chain", async () => {
+    const db = new MemDb();
+    seed(db, DEF());
+    const base = db.jobs.get("j1") as Row;
+    db.jobs.set("busy", { ...base, id: "busy", status: "running" });
+    db.failClaims = true; // the claim loses to the seat cap
+    const sent: { jobId: string }[] = [];
+    const seatQueue = { send: async (m: { jobId: string }) => void sent.push(m) };
+    const nudged = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 5, seatQueue }, "j1", { nudge: true });
+    expect(nudged.status).toBe("skipped");
+    expect(sent).toEqual([]);
+    const plain = await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 5, seatQueue }, "j1");
+    expect(plain.status).toBe("skipped");
+    expect(sent.map((m) => m.jobId)).toEqual(["j1"]);
+    // A chain wake re-sends its own token so the seat DO can drop duplicates.
+    sent.length = 0;
+    await runSeatJob({ ...deps(db, new FakeContainer()), maxRunning: 5, seatQueue }, "j1", { chain: "tok" });
+    expect(sent).toEqual([{ jobId: "j1", chain: "tok" }]);
+  });
+
+  it("jitters the saturated re-wake between 5 and 10 minutes", () => {
+    expect(saturatedRewakeDelay(() => 0)).toBe(300);
+    expect(saturatedRewakeDelay(() => 0.999)).toBe(599);
   });
 
   it("yields the last free seat to a higher-priority queued job", async () => {

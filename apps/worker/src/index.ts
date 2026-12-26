@@ -1048,7 +1048,7 @@ const STRANDED_AFTER_MS = 5 * 60_000;
 const STRANDED_MAX_AGE_MS = 24 * 3_600_000;
 const STRANDED_PER_TICK = 10;
 
-async function wakeSeat(env: WorkerEnv, jobId: string): Promise<void> {
+async function wakeSeat(env: WorkerEnv, jobId: string, nudge = false): Promise<void> {
   try {
     // Previews wake the staging seats (their SEAT_QUEUE producer points
     // at the staging queue); production wakes production seats.
@@ -1058,7 +1058,7 @@ async function wakeSeat(env: WorkerEnv, jobId: string): Promise<void> {
     // Admin switch: route every job to external pull runners.
     const wakesOff = parseSeatWakesOff(await getSetting(env.DB, SETTING_KEYS.seatWakesOff));
     if ("on" in wakesOff && wakesOff.on) return;
-    await env.SEAT_QUEUE.send({ jobId });
+    await env.SEAT_QUEUE.send(nudge ? { jobId, nudge: true } : { jobId });
     log("info", "seat wake enqueued", { jobId });
     await audit(env.DB, "seat-wake", "wake.enqueued", jobId);
   } catch (err) {
@@ -5039,7 +5039,7 @@ export default {
           maxAgeMs: STRANDED_MAX_AGE_MS,
           limit: STRANDED_PER_TICK,
         });
-        for (const jobId of stranded) await wakeSeat(env, jobId);
+        for (const jobId of stranded) await wakeSeat(env, jobId, true);
         if (stranded.length > 0) log("info", "stranded jobs re-woken", { count: stranded.length });
       } catch (err) {
         log("warn", "stranded re-wake failed", { error: String(err) });
